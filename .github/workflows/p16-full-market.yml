@@ -1,0 +1,42 @@
+name: P16 Full Market Coverage (READ ONLY)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: p16-full-market
+  cancel-in-progress: false
+
+jobs:
+  full-market:
+    runs-on: ubuntu-latest
+    timeout-minutes: 105
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+
+      - name: Install and verify dependencies
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip check
+
+      - name: Read-only full market coverage
+        run: python -u tools/p16_full_market.py --minutes 90 --output p16_full_market.json
+
+      - name: Upload full market report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: p16-full-market-report
+          path: p16_full_market.json
+          retention-days: 1
+          if-no-files-found: error
