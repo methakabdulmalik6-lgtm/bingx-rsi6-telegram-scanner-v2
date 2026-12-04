@@ -1,0 +1,39 @@
+name: P18 Speed and Scope Coverage (READ ONLY)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: p18-speed-coverage
+  cancel-in-progress: false
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+      - name: Install and verify dependencies
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip check
+      - name: Offline regression
+        run: |
+          if [ ! -f .github/workflows/scan.yml ]; then
+            cp docs/P16_production_scan.yml.disabled .github/workflows/scan.yml
+          fi
+          python -m unittest discover -s tests -q
+      - name: Read-only full scope speed and coverage
+        run: python -u tools/p18_speed_probe.py --mode full --minutes 60 --output p18_market.json
+      - name: Upload public benchmark report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: p18-speed-coverage-report
+          path: p18_market.json
+          retention-days: 3
+          if-no-files-found: error
