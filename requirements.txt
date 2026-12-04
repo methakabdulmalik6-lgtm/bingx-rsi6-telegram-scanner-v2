@@ -1,0 +1,6 @@
+# Security floors; full resolved-version audit required before deployment.
+requests>=2.33.0,<3.0.0
+urllib3>=2.8.0,<3.0.0
+
+# Authenticated state encryption; audit resolved version before deployment.
+cryptography>=46.0.4,<50

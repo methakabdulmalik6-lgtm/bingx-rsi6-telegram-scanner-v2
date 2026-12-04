@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+alert_state.json
+alert_state.json.bak
+manual_state.json
+manual_state.json.bak
+.alert_state.json.*.tmp
+.manual_state.json.*.tmp
+
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+state.enc
+.state.enc.*.tmp
