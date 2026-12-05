@@ -32,6 +32,30 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(e.candidates[S]['hard_ms'],T+10)
         e.last_rest[S]=T+9
         self.assertEqual(next_work([e],T+12)[1][1],'candidate')
+    def test_ready_guard_preempts_aged_recovery_for_another_symbol(self):
+        guard=QueueEngine([S],T+STEP)
+        recovery=QueueEngine(['ETH-USDT'],T+STEP)
+        recovery.enqueue('ETH-USDT','rollover',T)
+        preview(guard,T+180_000,5.4)
+        self.assertEqual(next_work([recovery,guard],T+180_001)[1][1],'candidate')
+
+    def test_boundary_reserve_keeps_recovery_from_blocking_candidates(self):
+        e=QueueEngine([S],T+STEP)
+        ms=T+STEP-2000
+        e.enqueue(S,'rollover',T)
+        self.assertIsNone(next_work([e],ms))
+        e.last_rest[S]=ms-1000
+        preview(e,ms,5.4)
+        self.assertEqual(next_work([e],ms)[1][1],'candidate')
+
+    def test_earlier_guard_deadline_preempts_later_hard_deadline(self):
+        guard=QueueEngine([S],T+STEP)
+        hard=QueueEngine(['ETH-USDT'],T+STEP)
+        preview(guard,T+1000,5.4)
+        hard.latest_previews['ETH-USDT']={'rsi':5,'time':T,'observed_ms':T+40_000}
+        hard.enqueue('ETH-USDT','candidate',T+40_000)
+        self.assertIs(next_work([hard,guard],T+40_001)[0],guard)
+
     def test_recent_guard_does_not_block_data_gate(self):
         e,c,new=seeded();preview(e,new+2000,5.4)
         r=gate([e],[S],[S],new+2001,new)

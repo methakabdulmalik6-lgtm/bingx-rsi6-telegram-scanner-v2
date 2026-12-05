@@ -10,7 +10,7 @@ from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from market_data import MarketDataError
 from tools.p193_candle_cache import (CandleCache, RolloverEngine, coverage, hour, now_ms,
-                                     STEP, AGE_PRIORITY_MS, MIN_RECHECK_MS, PRIORITY,
+                                     STEP, MIN_RECHECK_MS,
                                      receiver, shards, inventory, P18Client, scanner)
 from tools.p19_hybrid import LOW, HIGH, GUARD_LOW, GUARD_HIGH, final_observation
 
@@ -23,6 +23,15 @@ MAX_GATE_SAMPLE_GAP=10
 DRAIN_SECONDS=65
 MAX_CANDIDATE_SAMPLES=4096
 HARD_REPEAT_MS=10_000
+# Reserve time for pacing and a normal response before the candle closes.
+BOUNDARY_RESERVE_MS=15_000
+
+
+def candidate_deadline(candidate):
+    deadline=candidate['first_ms']+GUARD_SLA_MS
+    if candidate['hard_ms'] is not None:
+        deadline=min(deadline,candidate['hard_ms']+HARD_SLA_MS)
+    return min(deadline,candidate['hour']+STEP)
 
 
 class QueueEngine(RolloverEngine):
@@ -87,8 +96,7 @@ class QueueEngine(RolloverEngine):
                 if hour(ms)!=c['hour']:
                     self.violation(s,c,'hour_expired',ms);del self.candidates[s]
                     continue
-                deadline=min(c['first_ms']+GUARD_SLA_MS,
-                             c['hard_ms']+HARD_SLA_MS if c['hard_ms'] is not None else float('inf'))
+                deadline=candidate_deadline(c)
                 if ms>deadline and not c['overdue_logged']:
                     self.violation(s,c,'deadline_missed',ms);c['overdue_logged']=True
 
@@ -133,6 +141,7 @@ class QueueEngine(RolloverEngine):
     def candidate_ready(self,s,ms):
         c=self.candidates[s]
         if ms<self.retry_after.get(s,0):return False
+        if candidate_deadline(c)-ms<=BOUNDARY_RESERVE_MS:return True
         if c['hard_ms'] is not None:
             hard_zones={'long' if v<=LOW else 'short' for _,v in c['samples'] if v<=LOW or v>=HIGH}
             last=self.last_hard_covered.get(s)
@@ -150,19 +159,21 @@ def next_work(engines,ms,candidates_only=False):
             e.check_candidates(ms)
             for s,c in e.candidates.items():
                 if e.candidate_ready(s,ms):
-                    due=min(c['first_ms']+GUARD_SLA_MS,c['hard_ms']+HARD_SLA_MS if c['hard_ms'] is not None else float('inf'))
-                    choices.append((0 if c['hard_ms'] is not None else 2,due,s,i,'candidate',c['first_ms']))
-            if not candidates_only:
+                    choices.append((0,candidate_deadline(c),s,i,'candidate',c['first_ms']))
+            if not candidates_only and hour(ms)+STEP-ms>BOUNDARY_RESERVE_MS:
                 for s,(reason,t) in e.pending.items():
                     if ms>=e.retry_after.get(s,0) and ms-e.last_rest.get(s,0)>=MIN_RECHECK_MS:
-                        choices.append((1 if ms-t>=AGE_PRIORITY_MS else 3,t,s,i,reason,t))
+                        choices.append((1,t,s,i,reason,t))
     if not choices:return None
     _,_,s,i,reason,t=min(choices)
     e=engines[i]
     with e.lock:
         if reason!='candidate':
-            if s not in e.pending:return None
-            e.pending.pop(s)
+            job=e.pending.pop(s,None)
+            if job is None:return None
+            reason,t=job
+        elif s not in e.candidates or not e.candidate_ready(s,ms):
+            return None
         e.last_rest[s]=ms
         return e,(s,reason,t)
 
@@ -204,7 +215,7 @@ def gate(engines,selected,audit,ms,target):
         return r
 
 
-def serve(cache,get,e,s,reason,queued,audit,target,failures):
+def serve(cache,get,e,s,reason,queued,audit,target,failures,failure_events):
     try:
         ms=now_ms()
         full_audit=ms>=target and s in audit and s not in e.audit_verified
@@ -219,6 +230,8 @@ def serve(cache,get,e,s,reason,queued,audit,target,failures):
             # verified again. Candidate remains pending and its age is retained.
             e.enqueue(s,'rollover' if now_ms()>=target else 'no_seed',now_ms())
         failures[s]=str(exc)[:180]
+        failure_events.append({'symbol':s,'reason':reason,'queued_ms':queued,
+                               'observed_ms':now_ms(),'error':failures[s]})
 
 
 def full_stage(selected,get,deadline,cache_path):
@@ -229,9 +242,10 @@ def full_stage(selected,get,deadline,cache_path):
     cache=CandleCache(selected);owner={s:e for e in engines for s in e.symbols}
     audit={s for group in groups for s in group[:3]}
     stop=threading.Event();threads=[]
-    target_scheduled=False;checkpoint=None;bootstrap_done=set();failures={}
+    target_scheduled=False;checkpoint=None;bootstrap_done=set();failures={};failure_events=[]
     last_progress=0;last_sample=0;ready_since=None;max_sample_gap=0;accepted=None;sample_count=0
     boot=list(selected)
+    last_target_snapshot=None
     try:
         for e in engines:
             t=threading.Thread(target=receiver,args=(e,stop),daemon=True)
@@ -239,6 +253,9 @@ def full_stage(selected,get,deadline,cache_path):
         while time.monotonic()<deadline-DRAIN_SECONDS-15:
             ms=now_ms()
             if hour(ms)>target:break
+            # Finish observation inside the target candle. Leave a full drain
+            # budget and receiver shutdown time before the next rollover.
+            closing_target=(ms>=target+STEP-(DRAIN_SECONDS+15)*1000)
             if ms>=target and not target_scheduled:
                 checkpoint=cache.checkpoint(cache_path,ms);target_scheduled=True
                 for s,e in owner.items():
@@ -252,6 +269,7 @@ def full_stage(selected,get,deadline,cache_path):
                 gap=mono-last_sample if last_sample else 0
                 last_sample=mono;sample_count+=1
                 snap=gate(engines,selected,audit,None,target)
+                last_target_snapshot=snap
                 if snap['live_gate_passed']:
                     if ready_since is None or gap>MAX_GATE_SAMPLE_GAP:
                         ready_since=mono
@@ -259,6 +277,8 @@ def full_stage(selected,get,deadline,cache_path):
                     if mono-ready_since>=GATE_HOLD_SECONDS:
                         accepted=snap;break
                 else:ready_since=None
+            if closing_target:
+                break
             if mono-last_progress>=60:
                 last_progress=mono
                 q=queue_status(engines,ms)
@@ -272,15 +292,15 @@ def full_stage(selected,get,deadline,cache_path):
                     'candidate_violations':len(q['candidate_violations'])}),flush=True)
             # During bootstrap, don't starve already observed signal candidates.
             work=next_work(engines,ms,candidates_only=bool(boot))
-            if work is None and boot:
+            if work is None and boot and hour(ms)+STEP-ms>BOUNDARY_RESERVE_MS:
                 s=boot.pop(0);e=owner[s];queued=ms;reason='no_seed'
                 with e.lock:e.pending.pop(s,None);e.last_rest[s]=ms
                 bootstrap_done.add(s);work=e,(s,reason,queued)
             if work:
                 e,(s,reason,queued)=work
-                serve(cache,get,e,s,reason,queued,audit,target,failures)
+                serve(cache,get,e,s,reason,queued,audit,target,failures,failure_events)
             else:stop.wait(.2)
-        result=accepted or gate(engines,selected,audit,None,target)
+        result=accepted or last_target_snapshot or gate(engines,selected,audit,None,target)
     finally:
         stop.set()
         join_end=time.monotonic()+15
@@ -291,14 +311,14 @@ def full_stage(selected,get,deadline,cache_path):
     # No extra structural failures or deadline violations may be hidden.
     drain_started=time.monotonic()
     drain_end=min(deadline-5,drain_started+DRAIN_SECONDS)
-    if accepted and not live:
+    if not live:
         while time.monotonic()<drain_end and hour(now_ms())==target:
             q=queue_status(engines,now_ms())
             if not q['candidate_pending']:break
             work=next_work(engines,now_ms(),candidates_only=True)
             if work:
                 e,(s,reason,queued)=work
-                serve(cache,get,e,s,reason,queued,audit,target,failures)
+                serve(cache,get,e,s,reason,queued,audit,target,failures,failure_events)
             else:time.sleep(.2)
     q=queue_status(engines,now_ms())
     residual={s:r for e in engines for s,r in e.pending.items()}
@@ -306,7 +326,7 @@ def full_stage(selected,get,deadline,cache_path):
     result.update(live_threads_after_stop=live,bootstrap_attempted=len(bootstrap_done),
                   cache_counts=dict(cache.counts),closed_revisions=cache.revisions,
                   boundary_checkpoint=checkpoint,final_checkpoint=cache.checkpoint(cache_path,now_ms()),
-                  remaining_failures=failures,sustained_gate_30s=accepted is not None,
+                  remaining_failures=failures,rest_failure_events=failure_events,sustained_gate_30s=accepted is not None,
                   gate_sample_count=sample_count,gate_max_sample_gap_seconds=round(max_sample_gap,3),
                   candidate_drain=q,drain_seconds=round(time.monotonic()-drain_started,3),
                   post_drain_recovery_pending=residual,post_drain_seed_failures=residual_failures,

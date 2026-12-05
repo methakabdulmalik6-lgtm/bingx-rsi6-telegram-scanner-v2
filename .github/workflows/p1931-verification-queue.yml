@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - 'fix/p19-3-1-verification-queue'
+      - 'fix/p19-3-1-live-gate'
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,7 +12,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   full:
-    if: github.ref_name == 'fix/p19-3-1-verification-queue'
+    if: github.ref_name == 'fix/p19-3-1-verification-queue' || github.ref_name == 'fix/p19-3-1-live-gate'
     runs-on: ubuntu-latest
     timeout-minutes: 95
     steps:
