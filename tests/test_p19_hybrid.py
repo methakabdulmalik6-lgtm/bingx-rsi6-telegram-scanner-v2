@@ -72,3 +72,20 @@ class HybridV2Tests(unittest.TestCase):
         e=Engine([S]);e.seed(S,snapshot());e.enqueue(S,'candidate',T+2)
         self.assertIsNone(e.pop(T+3))
         self.assertIsNotNone(e.pop(T+1+MIN_RECHECK_MS))
+
+    def test_no_startup_rest_burst(self):
+        e=Engine([S]);e.seed(S,snapshot())
+        e.maintenance(T+100000)
+        self.assertFalse(e.pending)
+        e.subscribed_ms[S]=T
+        e.maintenance(T+30000)
+        self.assertFalse(e.pending)
+    def test_failed_history_backoff(self):
+        e=Engine([S]);e.fail_seed(S,MarketDataError('Not enough candles'),T)
+        e.enqueue(S,'no_seed',T+1)
+        self.assertIsNone(e.pop(T+60000))
+        self.assertIsNotNone(e.pop(T+300000))
+    def test_regression_cannot_refresh_stream(self):
+        e=Engine([S]);e.seed(S,snapshot());e.observe(S,raw(T),T+1)
+        row=raw(T);row['volume']='99';e.observe(S,row,T+2)
+        self.assertEqual(e.last[S][1],T+1)

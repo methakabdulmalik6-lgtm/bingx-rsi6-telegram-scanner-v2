@@ -37,3 +37,12 @@ class ScopeTests(unittest.TestCase):
         schedule=[dict(symbol='NCCOGOLD2USD-USDT',contractType='nonCryptoCommodity',marketStatus='open')]
         with patch.object(s,'bingx_get',side_effect=[contracts,schedule]):
             self.assertEqual(s.get_crypto_usdt_contracts(),['BTC-USDT'])
+
+    def test_explicit_user_exclusions_even_if_active(self):
+        from tools.p183_scope import USER_EXCLUDED
+        symbols=sorted(USER_EXCLUDED|{'BTC-USDT'})
+        schedule=[dict(symbol='NCSKDECK2USD-USDT',contractType='nonCryptoStock',marketStatus='open')]
+        mapping=classify_crypto_scope(symbols,schedule)
+        self.assertEqual({s for s,v in mapping.items() if v['scope_class']=='excluded_user'},USER_EXCLUDED)
+        with patch.object(s,'get_active_usdt_contracts',return_value=symbols),patch.object(s,'bingx_get',return_value=schedule):
+            self.assertEqual(s.get_crypto_usdt_contracts(),['BTC-USDT'])

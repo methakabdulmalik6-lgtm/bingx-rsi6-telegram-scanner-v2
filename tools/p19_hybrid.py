@@ -14,7 +14,7 @@ from uuid import uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from market_data import MarketDataError, active_contracts, integer, validate_klines
 from rsi_engine import calculate_rsi
-from tools.p183_scope import classify_crypto_scope
+from tools.p183_scope import classify_crypto_scope, USER_EXCLUDED
 from tools.p184_hybrid_probe import URL, KLINES, STEP, LIMIT, now_ms, decode_frame, parse_kline
 from tools.p18_speed_probe import P18Client
 from tools.p182_history import recover_history
@@ -25,7 +25,9 @@ LOW, HIGH = 5, 98
 GUARD_LOW, GUARD_HIGH = 6, 97
 MIN_RECHECK_MS = 20_000
 STALE_MS = 30_000
-AUDIT_MS = 120_000
+AUDIT_MS = 900_000  # Pilot baseline; tune from measured load, not a production SLA.
+FIRST_UPDATE_GRACE_MS = 45_000
+FAIL_RECHECK_MS = 300_000
 PRIORITY = {'candidate':0, 'rollover':1, 'reconnect':1, 'regression':1,
             'no_seed':2, 'stale':2, 'audit':3}
 
@@ -98,6 +100,7 @@ class Engine:
         self.counts, self.errors, self.seed_errors = Counter(),Counter(),{}
         self.finals, self.mismatches, self.latest_previews = {},{},{}
         self.active = False
+        self.subscribed_ms, self.retry_after = {}, {}
 
     def enqueue(self,symbol,reason,ms):
         with self.lock:
@@ -113,17 +116,20 @@ class Engine:
             self.seeds[symbol]=snapshot
             self.last_rest[symbol]=snapshot['observed_ms']
             self.seed_errors.pop(symbol,None)
+            self.retry_after.pop(symbol,None)
 
     def fail_seed(self,symbol,exc,ms):
         with self.lock:
             self.seeds.pop(symbol,None)
             self.last_rest[symbol]=ms
             self.seed_errors[symbol]=str(exc)[:160]
+            self.retry_after[symbol]=ms+FAIL_RECHECK_MS
 
     def disconnected(self,ms):
         with self.lock:
             self.active=False
             self.acks.clear()
+            self.subscribed_ms.clear()
             self.last.clear()
             # No stale stream can be used as current after a disconnect.
             for s in self.symbols:
@@ -136,7 +142,6 @@ class Engine:
             self.updates.add(symbol)
             self.counts['valid_ws_updates']+=1
             prev=self.last.get(symbol)
-            self.last[symbol]=(dict(row),ms)
             if prev and prev[0]['time']==row['time']:
                 old=prev[0]
                 if (Decimal(str(row['high']))<Decimal(str(old['high']))
@@ -145,6 +150,7 @@ class Engine:
                     self.counts['ws_regressions']+=1
                     self.enqueue(symbol,'regression',ms)
                     return
+            self.last[symbol]=(dict(row),ms)
             snapshot=self.seeds.get(symbol)
             if snapshot is None:
                 self.enqueue(symbol,'no_seed',ms)
@@ -168,15 +174,19 @@ class Engine:
         with self.lock:
             for s in sorted(self.symbols):
                 last=self.last.get(s)
+                subscribed=self.subscribed_ms.get(s)
+                if subscribed is None or ms-subscribed<FIRST_UPDATE_GRACE_MS:
+                    continue
                 if last is None or ms-last[1]>STALE_MS:
-                    self.enqueue(s,'stale',ms)
+                    if ms-self.last_rest.get(s,0)>=AUDIT_MS:
+                        self.enqueue(s,'stale',ms)
                 elif ms-self.last_rest.get(s,0)>=AUDIT_MS:
                     self.enqueue(s,'audit',ms)
 
     def pop(self,ms):
         with self.lock:
             ready=[(PRIORITY[r],t,s,r) for s,(r,t) in self.pending.items()
-                   if ms-self.last_rest.get(s,0)>=MIN_RECHECK_MS]
+                   if ms-self.last_rest.get(s,0)>=MIN_RECHECK_MS and ms>=self.retry_after.get(s,0)]
             if not ready:
                 return None
             _,t,s,r=min(ready)
@@ -223,6 +233,7 @@ def receiver(engine,stop,*,connect=None,clock=time.monotonic,clock_ms=now_ms):
                 if i<len(symbols) and clock()>=next_send:
                     s=symbols[i]; ident=str(uuid4()); ids[ident]=s
                     ws.send(json.dumps({'id':ident,'reqType':'sub','dataType':s+'@kline_1h'}))
+                    with engine.lock:engine.subscribed_ms[s]=clock_ms()
                     i+=1;next_send=clock()+.2
                 try:
                     frame=ws.recv()
@@ -249,7 +260,15 @@ def receiver(engine,stop,*,connect=None,clock=time.monotonic,clock_ms=now_ms):
                         if msg.get('data') is None:
                             continue
                     observed=clock_ms()
-                    symbol,row=parse_kline(msg,engine.symbols,observed)
+                    try:
+                        symbol,row=parse_kline(msg,engine.symbols,observed)
+                    except MarketDataError as exc:
+                        if str(exc)!='not a current hourly candle':raise
+                        # Validate previous-hour frame separately; never use it as current.
+                        symbol,row=parse_kline(msg,engine.symbols,observed-STEP)
+                        if symbol not in ids.values():raise MarketDataError('unsolicited update')
+                        with engine.lock:engine.counts['previous_hour_frames_ignored']+=1
+                        continue
                     if symbol not in ids.values():
                         raise MarketDataError('unsolicited update')
                     engine.observe(symbol,row,observed)
@@ -284,11 +303,14 @@ def stage(selected,get,seconds,deadline,seed_cache):
         except (MarketDataError,RuntimeError,ValueError,KeyError) as exc:
             e.fail_seed(s,exc,now_ms())
     initial_seeded=len(e.seeds)
+    # Explicit small REST audit sample; no full-cohort startup stale burst.
+    for s in selected[:3]:
+        if s in e.seeds:e.enqueue(s,'audit',now_ms())
     stop=threading.Event()
     thread=threading.Thread(target=receiver,args=(e,stop),daemon=True)
     thread.start()
     # Allow the subscription pacing plus a bounded observation window.
-    end=min(deadline,time.monotonic()+seconds+len(selected)*.25+5)
+    end=min(deadline,time.monotonic()+max(seconds,len(selected)*1.6)+len(selected)*.25+5)
     try:
         while time.monotonic()<end:
             ms=now_ms()
@@ -311,7 +333,8 @@ def stage(selected,get,seconds,deadline,seed_cache):
     with e.lock:
         seed_cache.update(e.seeds)
         for s in e.seed_errors:seed_cache.pop(s,None)
-        fresh={s for s,(_,ms) in e.last.items() if now_ms()-ms<=STALE_MS}
+        observed=now_ms()
+        fresh={s for s,(row,ms) in e.last.items() if 0<=observed-ms<=STALE_MS and row['time']<=observed<row['time']+STEP}
         transport=bool(selected and set(selected)==e.acks==fresh and not e.errors
                        and e.counts['ping']==e.counts['pong'] and not thread.is_alive())
         return {'selected':selected,'initial_seeded':initial_seeded,'seeded':len(e.seeds),
@@ -342,10 +365,12 @@ def run(output,sizes=(10,50,100),seconds=90):
         symbols=active_contracts(rows)
         mapping=classify_crypto_scope(symbols,get('/openApi/swap/v1/quote/tradingSchedule'))
         eligible=[s for s in symbols if mapping[s]['scope_class']=='crypto_candidate']
-        # Include previously failing precision and history examples if still eligible.
-        priority=('BTC-USDT','ETH-USDT','SOL-USDT','1000000MOG-USDT','10000NEX-USDT','ICEBERG-USDT','NAIWA-USDT')
+        # Retain the two prior precision mismatch cases for independent verification.
+        priority=('BTC-USDT','ETH-USDT','SOL-USDT','1000000MOG-USDT','10000NEX-USDT')
         eligible=list(dict.fromkeys([s for s in priority if s in eligible]+eligible))
         report.update(active_contracts=len(symbols),eligible=len(eligible),
+                      explicit_exclusions=sorted(USER_EXCLUDED),
+                      exclusions_present_in_active=sorted(USER_EXCLUDED.intersection(symbols)),
                       classification_counts=dict(Counter(x['scope_class'] for x in mapping.values())))
         for size in sizes:
             if size>len(eligible) or time.monotonic()>=deadline:
