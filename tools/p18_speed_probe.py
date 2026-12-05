@@ -1,12 +1,15 @@
 """P18 isolated read-only full-scope benchmark; no alerts, orders or state writes."""
 import argparse
 import json
+import logging
 import math
 import sys
 import time
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+
+import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bingx_client import BingXClient, BingXRequestError
@@ -15,12 +18,13 @@ from tools import p171_scope_probe as p
 
 
 class P18Client(BingXClient):
-    """Serial transport; start-to-start spacing, never faster than 1.05s.
+    """Serial public reads with bounded adaptive request spacing."""
 
-    Reuse P05 response validation and rate-limit backoff. No concurrent HTTP,
-    no hidden retries. Recovery is gradual rather than halving the interval.
-    """
-    RECOVERY_SUCCESSES = 60
+    # BingX publishes a shared 500/10s market-data limit per IP. Keep the
+    # original 1.05s floor because this runner cannot see other IP traffic.
+    MAX_INTERVAL = 2.5
+    RATE_LIMIT_STEP = 0.25
+    RECOVERY_SUCCESSES = 20
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -29,11 +33,20 @@ class P18Client(BingXClient):
         self.transport_seconds = 0.0
         self.min_start_gap = None
 
+    def _rate_limited(self, attempt, retry_after):
+        self.counts['rate_limited'] += 1
+        self.success_streak = 0
+        self.interval = min(self.MAX_INTERVAL, self.interval + self.RATE_LIMIT_STEP)
+        cooldown = max(5.0 * 2 ** (attempt - 1), retry_after)
+        self.cooldown_until = max(self.cooldown_until, self.clock() + cooldown)
+        logging.warning('P18 BingX rate limit: shared cooldown %.2fs, spacing %.2fs',
+                          cooldown, self.interval)
+
     def _success(self):
         self.counts['successful_requests'] += 1
         self.success_streak += 1
         if self.success_streak >= self.RECOVERY_SUCCESSES:
-            self.interval = max(self.BASE_INTERVAL, self.interval - 0.25)
+            self.interval = max(self.BASE_INTERVAL, self.interval - self.RATE_LIMIT_STEP)
             self.success_streak = 0
 
     def snapshot(self):
@@ -41,7 +54,8 @@ class P18Client(BingXClient):
         data.update(wait_seconds=round(self.wait_seconds, 3),
                     transport_seconds=round(self.transport_seconds, 3),
                     min_start_gap_seconds=self.min_start_gap,
-                    pacing='serial_start_to_start', base_interval_seconds=self.BASE_INTERVAL)
+                    pacing='serial_start_to_start', base_interval_seconds=self.BASE_INTERVAL,
+                    max_interval_seconds=self.MAX_INTERVAL)
         return data
 
     def get(self, session_factory, path, params=None, *, stop_requested=None):
@@ -60,6 +74,7 @@ class P18Client(BingXClient):
 
         # Hold lock across a logical request including its retries; strictly serial.
         with self.lock:
+            retry_at = 0.0
             for attempt in range(1, self.MAX_ATTEMPTS + 1):
                 check()
                 now = self.clock()
@@ -69,7 +84,7 @@ class P18Client(BingXClient):
                     self.counts['failed_requests'] += 1
                     raise BingXRequestError('BingX shared cooldown active; deferred', retryable=True, systemic=True, deferred=True)
                 spacing = 0 if self.last_start is None else self.last_start + self.interval - now
-                pause(max(0, cooldown, spacing))
+                pause(max(0, cooldown, spacing, retry_at - now))
                 start = self.clock()
                 if self.last_start is not None:
                     gap = start - self.last_start
@@ -92,7 +107,9 @@ class P18Client(BingXClient):
                 if not retryable or attempt == self.MAX_ATTEMPTS:
                     self.counts['failed_requests'] += 1
                     raise error
-                pause(2 ** (attempt - 1))
+                # Wait once for the largest of local backoff, server cooldown
+                # and spacing. The next iteration enforces shared constraints.
+                retry_at = self.clock() + 2 ** (attempt - 1)
         raise AssertionError('unreachable')
 
 
@@ -128,11 +145,12 @@ def status_evidence(rows):
 
 
 def run(output, *, mode='full', minutes=60, client=None, get=None, clock=time.monotonic,
-        now_ms=lambda:time.time_ns()//1_000_000):
+        now_ms=lambda:time.time_ns()//1_000_000, session_factory=None):
     if mode not in ('sample','full') or not 1 <= minutes <= 90: raise ValueError('Invalid mode or budget')
     started = clock(); deadline = started + minutes*60
     client = client or P18Client(p.scanner.BASE_URL)
-    get = get or (lambda path, params=None: client.get(p.scanner.get_session, path, params, stop_requested=lambda:clock()>=deadline))
+    session_factory = session_factory or p.scanner.get_session
+    get = get or (lambda path, params=None: client.get(session_factory, path, params, stop_requested=lambda:clock()>=deadline))
     r = {'scope':'P18 read-only; crypto candidates and gold/silver; no signals', 'mode':mode,
          'started_at':datetime.now(timezone.utc).isoformat(),'errors':[], 'pairs':[], 'stop_reason':'none',
          'classification_certified':False, 'chart_parity_certified':False, 'production_ready':False,
@@ -183,7 +201,13 @@ def run(output, *, mode='full', minutes=60, client=None, get=None, clock=time.mo
                 e=pairs[s,f]; e['attempts']=1; r['attempted_pairs']+=1
                 before=clock()
                 try:
-                    item=p.checked_metal_scan(s,f,calendars[s],get=get,clock_ms=now_ms) if s in calendars else p.p17.strict_scan(s,f,get=get,clock_ms=now_ms)
+                    def get_history(path, params):
+                        raw = get(path, params)
+                        e['history_received'] = True
+                        return raw
+
+                    item = (p.checked_metal_scan(s, f, calendars[s], get=get_history, clock_ms=now_ms)
+                            if s in calendars else p.p17.strict_scan(s, f, get=get_history, clock_ms=now_ms))
                     v=item.get('rsi')
                     if isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or not 0<=v<=100 or (item.get('symbol'),item.get('timeframe'))!=(s,f): raise MarketDataError('Invalid scan result')
                     e.update(item,outcome='validated',observed_at_ms=now_ms()); systemic=0
@@ -208,6 +232,11 @@ def run(output, *, mode='full', minutes=60, client=None, get=None, clock=time.mo
         r['outcome_counts']=dict(Counter(e['outcome'] for e in pairs.values()))
         r['timeframes']={f: {'scope_expected':sum(e.get('scope_class') in p.IN_SCOPE and e['timeframe']==f for e in pairs.values()), 'validated':sum(e['outcome']=='validated' and e['timeframe']==f for e in pairs.values()), 'attempted':sum('attempts' in e and e['timeframe']==f for e in pairs.values())} for f in p.FRAMES}
         r['scope_class_outcomes']={c:dict(Counter(e['outcome'] for e in pairs.values() if e.get('scope_class')==c)) for c in sorted({e['scope_class'] for e in pairs.values() if 'scope_class' in e})}
+        r['history_received_pairs'] = sum(e.get('history_received', False) for e in pairs.values())
+        r['selected_history_coverage_percent'] = (
+            100 * r['history_received_pairs'] / r['selected_pairs'] if r['selected_pairs'] else None)
+        r['selected_history_complete'] = bool(
+            r['selected_pairs'] and r['history_received_pairs'] == r['selected_pairs'])
         r['scope_coverage_percent']=100*r['validated_pairs']/r['scope_expected_pairs'] if r['scope_expected_pairs'] else None
         r['selected_coverage_percent']=100*r['validated_pairs']/r['selected_pairs'] if r['selected_pairs'] else None
         r['api']=client.snapshot(); r['elapsed_seconds']=round(clock()-started,3)
@@ -225,4 +254,12 @@ if __name__=='__main__':
     parser.add_argument('--mode',choices=('sample','full'),default='full')
     parser.add_argument('--minutes',type=int,default=60)
     parser.add_argument('--output',type=Path,default=Path('p18_market.json'))
-    a=parser.parse_args(); sys.exit(0 if run(a.output,mode=a.mode,minutes=a.minutes) else 1)
+    parser.add_argument('--use-env-proxy', action='store_true',
+                        help='Use the environment proxy and CA configuration for public BingX reads')
+    args = parser.parse_args()
+    if args.use_env_proxy:
+        with requests.Session() as session:
+            ok = run(args.output, mode=args.mode, minutes=args.minutes, session_factory=lambda: session)
+    else:
+        ok = run(args.output, mode=args.mode, minutes=args.minutes)
+    sys.exit(0 if ok else 1)
