@@ -12,7 +12,7 @@ from market_data import MarketDataError
 from tools.p193_candle_cache import (CandleCache, RolloverEngine, coverage, hour, now_ms,
                                      STEP, MIN_RECHECK_MS,
                                      receiver, shards, inventory, P18Client, scanner)
-from tools.p19_hybrid import LOW, HIGH, GUARD_LOW, GUARD_HIGH, final_observation
+from tools.p19_hybrid import LOW, HIGH, GUARD_LOW, GUARD_HIGH, STALE_MS, final_observation
 
 # Explicit pilot service objectives, not exchange guarantees. Every observed
 # candidate remains outstanding until a same-hour REST request covers it.
@@ -43,14 +43,17 @@ class QueueEngine(RolloverEngine):
         self.candidate_violations=[]
         self.candidate_latency_max_ms=0
         self.hard_latency_max_ms=0
-        self.last_sample_ms={}
+        self.last_sample={}
         self.last_hard_covered={}
         self.first_target_verified_ms={}
+        # This generation captures readiness losses between gate snapshots.
+        self.readiness_epoch=0
 
     def enqueue(self,symbol,reason,ms):
         with self.lock:
             if symbol not in self.symbols:raise ValueError('out of scope')
             if reason!='candidate':
+                self.readiness_epoch+=1
                 # Repeated no-seed/rollover observations are one requirement.
                 # Regression/reconnect events require a read started after them.
                 if reason in ('regression','reconnect'):
@@ -60,10 +63,11 @@ class QueueEngine(RolloverEngine):
             p=self.latest_previews.get(symbol)
             if not p or p['observed_ms']!=ms:
                 return
-            if ms<=self.covered_ms.get(symbol,-1) or ms<=self.last_sample_ms.get(symbol,-1):
+            sample=(ms,p['time'],p['rsi'])
+            if ms<self.covered_ms.get(symbol,-1) or sample==self.last_sample.get(symbol):
                 self.counts['candidate_duplicate_suppressed']+=1
                 return
-            self.last_sample_ms[symbol]=ms
+            self.last_sample[symbol]=sample
             hard=p['rsi']<=LOW or p['rsi']>=HIGH
             old=self.candidates.get(symbol)
             if old and old['hour']!=p['time']:
@@ -84,6 +88,30 @@ class QueueEngine(RolloverEngine):
                 if hard and old['hard_ms'] is None:old['hard_ms']=ms
                 self.counts['candidate_coalesced']+=1
             self.counts['candidate_queue_high_water']=max(self.counts['candidate_queue_high_water'],len(self.candidates))
+
+    def fail_seed(self,symbol,exc,ms):
+        with self.lock:
+            self.readiness_epoch+=1
+            super().fail_seed(symbol,exc,ms)
+
+    def observe(self,symbol,row,ms):
+        with self.lock:
+            # An update may repair an expired feed before the next snapshot.
+            # Record that gap before the old observation is replaced.
+            previous=self.last.get(symbol)
+            preview=self.latest_previews.get(symbol)
+            if previous and not 0<=ms-previous[1]<=STALE_MS:
+                self.readiness_epoch+=1
+            if preview and not 0<=ms-preview['observed_ms']<=STALE_MS:
+                self.readiness_epoch+=1
+            super().observe(symbol,row,ms)
+
+    def refresh_preview(self,symbol,row,ms):
+        with self.lock:
+            previous=self.preview_kind.get(symbol)
+            super().refresh_preview(symbol,row,ms)
+            if previous=='REST_closed' and self.preview_kind.get(symbol)!='REST_closed':
+                self.readiness_epoch+=1
 
     def violation(self,symbol,c,kind,ms):
         self.candidate_violations.append({'symbol':symbol,'kind':kind,'hour':c['hour'],
@@ -113,14 +141,14 @@ class QueueEngine(RolloverEngine):
                 first=self.target_verified_ms[symbol]
                 # Base class updates its timestamp on every read; retain first below.
                 self.target_verified_ms[symbol]=self.first_target_verified_ms.setdefault(symbol,first)
-            if c and c['hour']==snapshot['rows'][-1]['time'] and c['first_ms']<=req:
+            if c and c['hour']==snapshot['rows'][-1]['time'] and c['first_ms']<req:
                 self.candidate_latency_max_ms=max(self.candidate_latency_max_ms,ms-c['first_ms'])
-                if c['hard_ms'] is not None and c['hard_ms']<=req:
+                if c['hard_ms'] is not None and c['hard_ms']<req:
                     self.hard_latency_max_ms=max(self.hard_latency_max_ms,ms-c['hard_ms'])
                 self.counts['candidate_jobs_served']+=1
                 # New WS observations after request start are NOT covered by it.
-                covered=[(t,v) for t,v in c['samples'] if t<=req]
-                later=[(t,v) for t,v in c['samples'] if t>req]
+                covered=[(t,v) for t,v in c['samples'] if t<req]
+                later=[(t,v) for t,v in c['samples'] if t>=req]
                 hard_covered=[(t,v) for t,v in covered if v<=LOW or v>=HIGH]
                 if hard_covered:
                     self.last_hard_covered[symbol]=(ms,'long' if hard_covered[-1][1]<=LOW else 'short')
@@ -208,11 +236,42 @@ def gate(engines,selected,audit,ms,target):
         r=coverage(engines,selected,audit,ms,target)
         q=queue_status(engines,ms)
         r.update(q)
+        r['readiness_epochs']=[e.readiness_epoch for e in engines]
         r['recovery_gate_passed']=r['rollover_passed']
         # Any observed deadline miss or expired candidate is retained and blocks
         # acceptance. A live candidate within SLA does not mean corrupt history.
         r['live_gate_passed']=bool(r['recovery_gate_passed'] and not q['candidate_overdue'] and not q['candidate_violations'])
         return r
+
+
+
+class SustainedReadiness:
+    """Track whether a passing gate stayed valid between sampled snapshots."""
+    def __init__(self):
+        self.ready_since=None
+        self.last_sample=None
+        self.last_wall_ms=None
+        self.epochs=None
+        self.max_sample_gap=0
+
+    def sample(self,snapshot,mono):
+        gap=mono-self.last_sample if self.last_sample is not None else 0
+        wall_ms=snapshot['observed_ms']
+        wall_reversed=self.last_wall_ms is not None and wall_ms<self.last_wall_ms
+        epochs=tuple(snapshot['readiness_epochs'])
+        changed=self.epochs is not None and epochs!=self.epochs
+        self.last_sample=mono
+        self.last_wall_ms=wall_ms
+        self.epochs=epochs
+        if not snapshot['live_gate_passed']:
+            self.ready_since=None
+            return False
+        if self.ready_since is None or changed or wall_reversed or gap<0 or gap>MAX_GATE_SAMPLE_GAP:
+            self.ready_since=mono
+            self.max_sample_gap=0
+            return False
+        self.max_sample_gap=max(self.max_sample_gap,gap)
+        return mono-self.ready_since>=GATE_HOLD_SECONDS
 
 
 def serve(cache,get,e,s,reason,queued,audit,target,failures,failure_events):
@@ -243,7 +302,8 @@ def full_stage(selected,get,deadline,cache_path):
     audit={s for group in groups for s in group[:3]}
     stop=threading.Event();threads=[]
     target_scheduled=False;checkpoint=None;bootstrap_done=set();failures={};failure_events=[]
-    last_progress=0;last_sample=0;ready_since=None;max_sample_gap=0;accepted=None;sample_count=0
+    last_progress=0;last_sample=0;accepted=None;sample_count=0
+    sustained=SustainedReadiness()
     boot=list(selected)
     last_target_snapshot=None
     try:
@@ -266,17 +326,12 @@ def full_stage(selected,get,deadline,cache_path):
             # Evaluate the live gate while work is flowing, not just when idle.
             mono=time.monotonic()
             if target_scheduled and not boot and mono-last_sample>=1:
-                gap=mono-last_sample if last_sample else 0
-                last_sample=mono;sample_count+=1
                 snap=gate(engines,selected,audit,None,target)
+                mono=time.monotonic()
+                last_sample=mono;sample_count+=1
                 last_target_snapshot=snap
-                if snap['live_gate_passed']:
-                    if ready_since is None or gap>MAX_GATE_SAMPLE_GAP:
-                        ready_since=mono
-                    else:max_sample_gap=max(max_sample_gap,gap)
-                    if mono-ready_since>=GATE_HOLD_SECONDS:
-                        accepted=snap;break
-                else:ready_since=None
+                if sustained.sample(snap,mono):
+                    accepted=snap;break
             if closing_target:
                 break
             if mono-last_progress>=60:
@@ -327,7 +382,7 @@ def full_stage(selected,get,deadline,cache_path):
                   cache_counts=dict(cache.counts),closed_revisions=cache.revisions,
                   boundary_checkpoint=checkpoint,final_checkpoint=cache.checkpoint(cache_path,now_ms()),
                   remaining_failures=failures,rest_failure_events=failure_events,sustained_gate_30s=accepted is not None,
-                  gate_sample_count=sample_count,gate_max_sample_gap_seconds=round(max_sample_gap,3),
+                  gate_sample_count=sample_count,gate_max_sample_gap_seconds=round(sustained.max_sample_gap,3),
                   candidate_drain=q,drain_seconds=round(time.monotonic()-drain_started,3),
                   post_drain_recovery_pending=residual,post_drain_seed_failures=residual_failures,
                   elapsed_seconds=round(time.monotonic()-started,3))
