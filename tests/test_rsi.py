@@ -41,13 +41,13 @@ class RsiTests(unittest.TestCase):
     def test_seed(self):
         self.assertAlmostEqual(calculate_rsi([10,12,11,13,12,14,13]), 100*6/9,delta=1e-12)
     def test_exact_seed_thresholds(self):
-        for tf, threshold, up, down, expected in [('1h',5,1,19,'long'),('1h',98,49,1,'short'),('1d',8,2,23,'long'),('1d',96,24,1,'short')]:
+        for tf, threshold, up, down, expected in [('1h',5,1,19,'long'),('1h',98,49,1,'short'),('1d',6,3,47,'long'),('1d',96,24,1,'short')]:
             closes=[100,100+up,100+up-down]+[100+up-down]*4
             value=calculate_rsi(closes)
             self.assertEqual(value,threshold)
             self.assertEqual(s.get_signal(tf,value)[0],expected)
     def test_no_display_rounding_in_signal(self):
-        for tf, low, high in [('1h',5,98),('1d',8,96)]:
+        for tf, low, high in [('1h',5,98),('1d',6,96)]:
             self.assertEqual(s.get_signal(tf,low+0.001)[0],None)
             self.assertEqual(s.get_signal(tf,high-0.001)[0],None)
             self.assertEqual(s.get_signal(tf,low-0.001)[0],'long')

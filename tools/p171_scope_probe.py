@@ -15,13 +15,15 @@ from scan_engine import scan_pairs
 scanner = p17.scanner
 FRAMES = p17.FRAMES
 CONTRACTS = '/openApi/swap/v2/quote/contracts'
-# Exact registry from the 2026-12-04 P17 report; requires matching Commodity schedule type.
-GOLD = frozenset('NCCOGOLD2USD NCCOXAUAUD2USD NCCOXAUCAD2USD NCCOXAUCHF2USD NCCOXAUEUR2USD NCCOXAUGBP2USD NCCOXAUJPY2USD NCCOXAUKRW2USD NCCOXAUSGD2USD NCCOXAUZAR2USD'.split())
+# Metal registry verified against BingX contract display names. Classification
+# also requires the matching nonCryptoCommodity schedule type.
+GOLD = frozenset('NCCOGOLD2USD NCCOXAUAUD2USD NCCOXAUCAD2USD NCCOXAUCHF2USD NCCOXAUEUR2USD NCCOXAUGBP2USD NCCOXAUINR2USD NCCOXAUJPY2USD NCCOXAUKRW2USD NCCOXAUSGD2USD NCCOXAUZAR2USD'.split())
 SILVER = frozenset('NCCOXAG2USD NCCOXAGEUR2USD NCCOXAGJPYUSD'.split())
 BOTH = frozenset({'NCCOXAUXAG2USD'})
-OTHER = frozenset('NCCOHEATINGOIL2USD NCCOXPT2USD NCCO1OILWTI2USD NCCO724COPPER2USD NCCO1OILBRENT2USD NCCO7241NATGAS2USD NCCOPALLADIUM2USD NCCOXAUXPT2USD'.split())
-METALS = GOLD | SILVER | BOTH
-IN_SCOPE = {'crypto_candidate', 'gold', 'silver', 'gold_silver'}
+OTHER_METALS = frozenset('NCCOXPT2USD NCCO724COPPER2USD NCCOPALLADIUM2USD NCCOXAUXPT2USD NCCOALUMINIUM2USD NCCOLEAD2USD NCCOZINC2USD NCCONICKEL2USD'.split())
+OTHER = frozenset('NCCOHEATINGOIL2USD NCCO1OILWTI2USD NCCO1OILBRENT2USD NCCO7241NATGAS2USD'.split())
+METALS = GOLD | SILVER | BOTH | OTHER_METALS
+IN_SCOPE = {'crypto_candidate', 'gold', 'silver', 'gold_silver', 'other_metal'}
 
 
 def classify_scope(symbols, schedule):
@@ -39,6 +41,8 @@ def classify_scope(symbols, schedule):
                 scope = 'silver'
             elif asset in BOTH:
                 scope = 'gold_silver'
+            elif asset in OTHER_METALS:
+                scope = 'other_metal'
             elif asset in OTHER:
                 scope = 'excluded_other_commodity'
             else:
@@ -180,7 +184,7 @@ def run(output, mode='sample', minutes=15, *, contracts=None, schedule=None, tic
             result.update(attempted_pairs=len(report.attempts),pair_attempts=sum(report.attempts.values()),stop_reason=report.stop_reason or 'none')
         validated=sum(p['outcome']=='validated' for p in pairs.values())
         result['validated_pairs']=validated
-        result['metal_validated_pairs']=sum(p['outcome']=='validated' and p['scope_class'] in {'gold','silver','gold_silver'} for p in pairs.values())
+        result['metal_validated_pairs']=sum(p['outcome']=='validated' and p['scope_class'] in {'gold','silver','gold_silver','other_metal'} for p in pairs.values())
         result['scope_coverage_percent']=100*validated/result['scope_expected_pairs'] if result['scope_expected_pairs'] else None
         result['selected_coverage_percent']=100*validated/result['selected_pairs'] if result['selected_pairs'] else None
         result['provisional_full_scope_scan']=bool(result['scope_expected_pairs'] and validated==result['scope_expected_pairs'] and not result['unresolved_pairs'] and not result.get('ticker_missing'))

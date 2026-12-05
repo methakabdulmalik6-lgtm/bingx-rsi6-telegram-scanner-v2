@@ -29,7 +29,7 @@ class Baseline(unittest.TestCase):
 
     def test_strategy(self):
         self.assertEqual(s.RSI_LENGTH, 6)
-        self.assertEqual([(s.TIMEFRAMES[k]['long'], s.TIMEFRAMES[k]['short']) for k in ('1h','1d')], [(5,98),(8,96)])
+        self.assertEqual([(s.TIMEFRAMES[k]['long'], s.TIMEFRAMES[k]['short']) for k in ('1h','1d')], [(5,98),(6,96)])
     def test_rsi_rising(self): self.assertEqual(s.calculate_rsi(list(range(1,101))),100)
     def test_rsi_falling(self): self.assertEqual(s.calculate_rsi(list(range(100,0,-1))),0)
     def test_rsi_flat(self): self.assertEqual(s.calculate_rsi([10]*100),50)
@@ -37,7 +37,7 @@ class Baseline(unittest.TestCase):
     def test_rsi_wilder_seed(self): self.assertAlmostEqual(s.calculate_rsi([10,12,11,13,12,14,13]), 100*6/9, places=10)
     def test_rsi_wilder_update(self): self.assertAlmostEqual(s.calculate_rsi([10,12,11,13,12,14,13,15]), 100*14/19, places=10)
     def test_boundaries(self):
-        for tf, lo, hi in [('1h',5,98),('1d',8,96)]:
+        for tf, lo, hi in [('1h',5,98),('1d',6,96)]:
             with self.subTest(tf=tf):
                 for v, expected in [(lo,'long'),(lo+0.0001,None),(hi-0.0001,None),(hi,'short')]:
                     self.assertEqual(s.get_signal(tf,v)[0], expected)

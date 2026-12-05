@@ -30,8 +30,13 @@ class ScopeTests(unittest.TestCase):
     def test_all_registry(self):
         symbols=[s+'-USDT' for s in p.METALS|p.OTHER]
         m=p.classify_scope(symbols,[row(s) for s in symbols])
-        self.assertEqual(sum(r['scope_class'] in p.IN_SCOPE for r in m.values()),14)
-        self.assertEqual(sum(r['scope_class']=='excluded_other_commodity' for r in m.values()),8)
+        self.assertEqual(sum(r['scope_class'] in p.IN_SCOPE for r in m.values()),23)
+        self.assertEqual(sum(r['scope_class']=='other_metal' for r in m.values()),8)
+        self.assertEqual(sum(r['scope_class']=='excluded_other_commodity' for r in m.values()),4)
+    def test_other_metal_requires_commodity_schedule(self):
+        symbol = 'NCCO724COPPER2USD-USDT'
+        self.assertEqual(p.classify_scope([symbol], [row(symbol)])[symbol]['scope_class'], 'other_metal')
+        self.assertEqual(p.classify_scope([symbol], [row(symbol, 'nonCryptoStock')])[symbol]['scope_class'], 'unresolved')
     def test_unknown_commodity_not_excluded(self):
         s='NCCONEWGOLD-USDT'; self.assertEqual(p.classify_scope([s],[row(s)])[s]['scope_class'],'unresolved')
     def test_missing_metal_schedule(self):

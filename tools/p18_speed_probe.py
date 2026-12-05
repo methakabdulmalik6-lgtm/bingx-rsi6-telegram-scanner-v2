@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bingx_client import BingXClient, BingXRequestError
 from market_data import MarketDataError, active_contracts, integer, symbol_text, number, MIN_EPOCH_MS
 from tools import p171_scope_probe as p
+from tools.p182_history import recover_history
 
 
 class P18Client(BingXClient):
@@ -145,7 +146,7 @@ def status_evidence(rows):
 
 
 def run(output, *, mode='full', minutes=60, client=None, get=None, clock=time.monotonic,
-        now_ms=lambda:time.time_ns()//1_000_000, session_factory=None):
+        now_ms=lambda:time.time_ns()//1_000_000, session_factory=None, recover_missing=False):
     if mode not in ('sample','full') or not 1 <= minutes <= 90: raise ValueError('Invalid mode or budget')
     started = clock(); deadline = started + minutes*60
     client = client or P18Client(p.scanner.BASE_URL)
@@ -155,7 +156,7 @@ def run(output, *, mode='full', minutes=60, client=None, get=None, clock=time.mo
          'started_at':datetime.now(timezone.utc).isoformat(),'errors':[], 'pairs':[], 'stop_reason':'none',
          'classification_certified':False, 'chart_parity_certified':False, 'production_ready':False,
          'scope_expected_pairs':None,'validated_pairs':0,'selected_pairs':0, 'attempted_pairs':0,
-         'status_policy':'Only status 1 selected; status 25 undocumented and retained for audit.'}
+         'status_policy':'Only status 1 selected; status 25 restricts opening positions and is retained for audit.'}
     pairs = {}; eligible=[]; selected=[]; calendars={}
     try:
         rows = get(p.CONTRACTS)
@@ -204,6 +205,10 @@ def run(output, *, mode='full', minutes=60, client=None, get=None, clock=time.mo
                     def get_history(path, params):
                         raw = get(path, params)
                         e['history_received'] = True
+                        if recover_missing:
+                            raw, recovery = recover_history(get, path, params, raw)
+                            if recovery['attempted']:
+                                e['history_recovery'] = recovery
                         return raw
 
                     item = (p.checked_metal_scan(s, f, calendars[s], get=get_history, clock_ms=now_ms)
@@ -237,6 +242,8 @@ def run(output, *, mode='full', minutes=60, client=None, get=None, clock=time.mo
             100 * r['history_received_pairs'] / r['selected_pairs'] if r['selected_pairs'] else None)
         r['selected_history_complete'] = bool(
             r['selected_pairs'] and r['history_received_pairs'] == r['selected_pairs'])
+        r['history_recovery_attempts'] = sum('history_recovery' in e for e in pairs.values())
+        r['history_recovery_validated'] = sum('history_recovery' in e and e['outcome'] == 'validated' for e in pairs.values())
         r['scope_coverage_percent']=100*r['validated_pairs']/r['scope_expected_pairs'] if r['scope_expected_pairs'] else None
         r['selected_coverage_percent']=100*r['validated_pairs']/r['selected_pairs'] if r['selected_pairs'] else None
         r['api']=client.snapshot(); r['elapsed_seconds']=round(clock()-started,3)
@@ -256,10 +263,13 @@ if __name__=='__main__':
     parser.add_argument('--output',type=Path,default=Path('p18_market.json'))
     parser.add_argument('--use-env-proxy', action='store_true',
                         help='Use the environment proxy and CA configuration for public BingX reads')
+    parser.add_argument('--recover-missing', action='store_true',
+                        help='Make one targeted historical read for short or gapped candle responses')
     args = parser.parse_args()
     if args.use_env_proxy:
         with requests.Session() as session:
-            ok = run(args.output, mode=args.mode, minutes=args.minutes, session_factory=lambda: session)
+            ok = run(args.output, mode=args.mode, minutes=args.minutes, session_factory=lambda: session,
+                     recover_missing=args.recover_missing)
     else:
-        ok = run(args.output, mode=args.mode, minutes=args.minutes)
+        ok = run(args.output, mode=args.mode, minutes=args.minutes, recover_missing=args.recover_missing)
     sys.exit(0 if ok else 1)

@@ -54,7 +54,7 @@ TIMEFRAMES = {
     },
     "1d": {
         "interval": "1d",
-        "long": 8.0,
+        "long": 6.0,
         "short": 96.0,
     },
 }
