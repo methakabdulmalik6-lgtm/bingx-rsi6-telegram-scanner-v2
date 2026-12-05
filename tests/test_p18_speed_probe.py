@@ -40,7 +40,7 @@ class PacingTests(unittest.TestCase):
     def test_rate_limit_and_retry(self):
         t,c,starts,fac=self.setup_client(responses=[response(code=100410),response()])
         c.get(fac,'/a');self.assertGreaterEqual(starts[1]-starts[0],5.3-1e-8)
-        self.assertEqual(c.snapshot()['retries'],1);self.assertEqual(c.interval,2.1)
+        self.assertEqual(c.snapshot()['retries'],1);self.assertEqual(c.interval,1.30)
 
     def test_retry_after_long(self):
         t,c,starts,fac=self.setup_client(responses=[response(429,headers={'Retry-After':'120'})])
@@ -49,12 +49,38 @@ class PacingTests(unittest.TestCase):
         self.assertEqual(len(starts),1)
 
     def test_gradual_recovery(self):
-        t,c,starts,fac=self.setup_client(latency=0,responses=[response() for _ in range(61)])
-        c.interval=2.1
-        for _ in range(59):c.get(fac,'/a')
-        self.assertEqual(c.interval,2.1)
-        c.get(fac,'/a');self.assertAlmostEqual(c.interval,1.85)
-        c.interval=1.05;c.success_streak=59;c.get(fac,'/a');self.assertEqual(c.interval,1.05)
+        t, client, _, factory = self.setup_client(latency=0, responses=[response()] * 40)
+        client.interval = 1.30
+        for _ in range(client.RECOVERY_SUCCESSES - 1):
+            client.get(factory, '/test')
+        self.assertAlmostEqual(client.interval, 1.30)
+        client.get(factory, '/test')
+        self.assertAlmostEqual(client.interval, client.BASE_INTERVAL)
+        for _ in range(client.RECOVERY_SUCCESSES):
+            client.get(factory, '/test')
+        self.assertEqual(client.interval, client.BASE_INTERVAL)
+
+    def test_repeated_limits_respect_retry_after_and_spacing_cap(self):
+        replies = [response(429, headers={'Retry-After': '12'}), response()] * 10
+        _, client, starts, factory = self.setup_client(responses=replies)
+        for _ in range(10):
+            client.get(factory, '/test')
+        self.assertEqual(client.interval, 2.5)
+        self.assertEqual(client.snapshot()['retries'], 10)
+        for limited, retried in zip(starts[::2], starts[1::2]):
+            self.assertGreaterEqual(retried - limited, 12.3 - 1e-8)
+
+    def test_historical_request_count_with_intermittent_throttling(self):
+        # P18 originally had three discovery reads, 1,102 pairs and 23 limits.
+        replies = [response()] * 1105
+        for index in reversed(range(25, 25 * 24, 25)):
+            replies.insert(index, response(code=100410))
+        elapsed, client, starts, factory = self.setup_client(responses=replies)
+        for _ in range(1105):
+            client.get(factory, '/test')
+        self.assertEqual(client.snapshot()['code_100410'], 23)
+        self.assertLess(elapsed.now, 3600)
+        self.assertGreaterEqual(min(b - a for a, b in zip(starts, starts[1:])), 1.05 - 1e-8)
 
     def test_deadline_no_second_transport(self):
         t,c,starts,fac=self.setup_client(responses=[response(),response()])
@@ -96,7 +122,7 @@ class ScopeBenchmarkTests(unittest.TestCase):
         ok,r,c=self.run_case();self.assertTrue(ok);self.assertEqual(r['scope_expected_pairs'],6);self.assertEqual(r['validated_pairs'],6);self.assertEqual(len(c),9)
         self.assertFalse(r['production_ready']);self.assertFalse(r['classification_certified']);self.assertFalse(r['chart_parity_certified'])
     def test_short_no_retry(self):
-        ok,r,c=self.run_case(kline=lambda q:fixture(q['interval'],count=40));self.assertFalse(ok);self.assertEqual(len(c),9);self.assertEqual(r['outcome_counts']['insufficient_history'],6)
+        ok,r,c=self.run_case(kline=lambda q:fixture(q['interval'],count=40));self.assertFalse(ok);self.assertEqual(len(c),9);self.assertEqual(r['outcome_counts']['insufficient_history'],6);self.assertTrue(r['selected_history_complete']);self.assertEqual(r['selected_history_coverage_percent'],100);self.assertEqual(r['scope_coverage_percent'],0)
     def test_gap_not_retried(self):
         def bad(q):
             f=fixture(q['interval']);f[0]['time']-=2*86400000;return f
@@ -110,7 +136,7 @@ class ScopeBenchmarkTests(unittest.TestCase):
     def test_unknown_commodity(self):
         u='NCCONEW-USDT';ok,r,c=self.run_case(rows=[contract(B),contract(u)],sched=[row(u)]);self.assertFalse(ok);self.assertEqual(r['unresolved_pairs'],2)
     def test_deadline(self):
-        ok,r,c=self.run_case(advance=31);self.assertFalse(ok);self.assertEqual(r['stop_reason'],'deadline');self.assertEqual(r['attempted_pairs'],2);self.assertEqual(r['outcome_counts']['not_attempted'],4)
+        ok,r,c=self.run_case(advance=31);self.assertFalse(ok);self.assertEqual(r['stop_reason'],'deadline');self.assertEqual(r['attempted_pairs'],2);self.assertEqual(r['outcome_counts']['not_attempted'],4);self.assertEqual(r['history_received_pairs'],2);self.assertFalse(r['selected_history_complete'])
     def test_ticker_missing(self):
         ok,r,c=self.run_case(tickers=[]);self.assertFalse(ok);self.assertEqual(len(r['ticker_missing']),3)
     def test_schedule_failure(self):
