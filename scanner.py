@@ -52,11 +52,6 @@ TIMEFRAMES = {
         "long": 5.0,
         "short": 98.0,
     },
-    "1d": {
-        "interval": "1d",
-        "long": 6.0,
-        "short": 96.0,
-    },
 }
 
 KLINE_LIMIT = 100
@@ -156,6 +151,19 @@ def get_active_usdt_contracts():
     )
 
     return active_contracts(data)
+
+
+def get_crypto_usdt_contracts():
+    """Provisional crypto scope; reject unresolved and known TradFi symbols."""
+    from tools.p183_scope import classify_crypto_scope
+    symbols = get_active_usdt_contracts()
+    schedule = bingx_get("/openApi/swap/v1/quote/tradingSchedule")
+    mapping = classify_crypto_scope(symbols, schedule)
+    chosen = [symbol for symbol in symbols if mapping[symbol]["scope_class"] == "crypto_candidate"]
+    logging.info("P18.3 scope: %s", dict(Counter(row["scope_class"] for row in mapping.values())))
+    if not chosen:
+        raise MarketDataError("No eligible crypto candidates")
+    return chosen
 
 
 def get_24h_ticker_map():
@@ -615,6 +623,8 @@ def start_telegram_receiver():
 def process_scan_result(state, item, ticker_map, ticker_requested_mono=None):
     """Single-writer active-zone deduplication, with independent destination receipts."""
     symbol, timeframe = item["symbol"], item["timeframe"]
+    if timeframe not in TIMEFRAMES:
+        return "out_of_scope"
     state_key = f"{symbol}|{timeframe}"
     zones = state["zones"]
     records = state.setdefault("deliveries", {})
@@ -733,7 +743,7 @@ def scan_cycle(state, *, priority=(), deadline=None):
         "Loading active BingX USDT perpetual contracts..."
     )
 
-    symbols = get_active_usdt_contracts()
+    symbols = get_crypto_usdt_contracts()
 
     logging.info(
         "Found %s active USDT contracts",

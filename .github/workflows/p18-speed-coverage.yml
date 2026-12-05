@@ -1,4 +1,4 @@
-name: P18 Speed and Scope Coverage (READ ONLY)
+name: P18.3 Crypto Hourly Coverage (READ ONLY)
 on:
   workflow_dispatch:
 permissions:
@@ -28,7 +28,7 @@ jobs:
           fi
           python -m unittest discover -s tests -q
       - name: Read-only full scope speed and coverage
-        run: python -u tools/p18_speed_probe.py --mode full --minutes 60 --recover-missing --output p18_market.json
+        run: python -u tools/p18_speed_probe.py --mode full --minutes 60 --recover-missing --crypto-hourly --output p18_market.json
       - name: Upload public benchmark report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

@@ -46,7 +46,7 @@ class SchedulerTests(unittest.TestCase):
             if pair==('A','1h') and calls.count(pair)==1: raise MarketDataError('gap')
             return item(symbol,tf)
         r=scan_pairs(['A','B'], ['1h','1d'], scan,max_workers=1)
-        self.assertEqual(calls,[('A','1h'),('A','1d'),('B','1h'),('B','1d'),('A','1h')])
+        self.assertEqual(calls,[('A','1h'),('A','1d'),('B','1h'),('B','1h'),('A','1h')])
         self.assertEqual((r.first_pass_successes,r.recovered,r.coverage),(3,1,100))
         self.assertFalse(r.failures)
 
@@ -157,16 +157,16 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(next_cycle_delay(1,1,0,-1),0)
 
     def test_integration_recovered_pair_alerted_once_and_missing_state_preserved(self):
-        state={'zones':{'B|1d':'long'}}; calls=Counter()
+        state={'zones':{'B|1h':'long'}}; calls=Counter()
         def scan(symbol,tf):
             calls[(symbol,tf)]+=1
             if (symbol,tf)==('A','1h') and calls[(symbol,tf)]==1: raise MarketDataError('gap')
-            if (symbol,tf)==('B','1d'): raise MarketDataError('gap')
+            if (symbol,tf)==('B','1h'): raise MarketDataError('gap')
             return item(symbol,tf,4 if (symbol,tf)==('A','1h') else 50)
-        with patch.object(s,'get_active_usdt_contracts',return_value=['A','B']),patch.object(s,'get_24h_ticker_map',return_value={}),patch.object(s,'scan_one_timeframe',side_effect=scan),patch.object(s,'get_latest_price',return_value=10),patch.object(s,'send_telegram_alert',side_effect=acknowledge_mock) as send,patch.object(s,'save_state'):
+        with patch.object(s,'get_crypto_usdt_contracts',return_value=['A','B']),patch.object(s,'get_24h_ticker_map',return_value={}),patch.object(s,'scan_one_timeframe',side_effect=scan),patch.object(s,'get_latest_price',return_value=10),patch.object(s,'send_telegram_alert',side_effect=acknowledge_mock) as send,patch.object(s,'save_state'):
             r=s.scan_cycle(state)
-        self.assertEqual(r.coverage,75); self.assertEqual(r.recovered,1)
-        self.assertEqual(send.call_count,1); self.assertEqual(state['zones'],{'B|1d':'long','A|1h':'long'})
+        self.assertEqual(r.coverage,50); self.assertEqual(r.recovered,1)
+        self.assertEqual(send.call_count,1); self.assertEqual(state['zones'],{'B|1h':'long','A|1h':'long'})
 
     def test_real_client_classifies_retry_exhaustion_and_denial(self):
         clock=transport_tests.FakeTime()

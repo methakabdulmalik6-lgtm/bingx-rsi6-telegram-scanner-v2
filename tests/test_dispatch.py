@@ -21,7 +21,7 @@ class DispatchTests(unittest.TestCase):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         self.stack.enter_context(patch('requests.sessions.Session.request', side_effect=AssertionError('network disabled')))
-        self.stack.enter_context(patch.object(s, 'get_active_usdt_contracts', return_value=['A','B']))
+        self.stack.enter_context(patch.object(s, 'get_crypto_usdt_contracts', return_value=['A','B']))
         self.stack.enter_context(patch.object(s, 'get_24h_ticker_map', return_value={'A': {'quoteVolume': 500, 'quoteVolume_close_ms': time.time_ns()//1_000_000}} ))
         self.stack.enter_context(patch.object(s, 'save_state'))
         self.latest = self.stack.enter_context(patch.object(s, 'get_latest_price', side_effect=AssertionError('No extra price request')))
@@ -42,18 +42,18 @@ class DispatchTests(unittest.TestCase):
             observed.append(sent.wait(2))
             return row(symbol, tf)
         r = self.cycle({'zones':{}}, scan, lambda **kw: sent.set())
-        self.assertEqual(observed, [True]*3)
+        self.assertEqual(observed, [True])
         self.assertEqual(r.coverage,100)
-        self.assertEqual(r.dispatch_counts, {'sent':1,'neutral':3})
+        self.assertEqual(r.dispatch_counts, {'sent':1,'neutral':1})
 
     def test_slow_telegram_does_not_block_remaining_scan(self):
         started = threading.Event(); scan_end = threading.Event(); observed=[]
         def scan(symbol, tf):
             if (symbol, tf) == ('A','1h'):
                 return row(symbol, tf,4)
-            if (symbol,tf)==('A','1d'):
+            if (symbol,tf)==('B','1h'):
                 observed.append(started.wait(2))
-            if (symbol,tf)==('B','1d'):
+            if (symbol,tf)==('B','1h'):
                 scan_end.set()
             return row(symbol,tf)
         def send(**kw):
@@ -73,7 +73,7 @@ class DispatchTests(unittest.TestCase):
             observed.append(first_request.wait(2)); return row(symbol,tf)
         with patch.object(s,'telegram_api_request',side_effect=api) as mock,patch.object(s,'scan_one_timeframe',side_effect=scan):
             r=s.scan_cycle({'zones':{}})
-        self.assertEqual(observed,[True]*3)
+        self.assertEqual(observed,[True])
         self.assertEqual([c.args[0] for c in mock.call_args_list],['sendMessage','sendMessage','editMessageText','editMessageText'])
         self.assertEqual(r.dispatch_counts['sent'],1)
 
@@ -105,7 +105,7 @@ class DispatchTests(unittest.TestCase):
             if kw['symbol']=='A': raise RuntimeError('mock failure')
         r=self.cycle(state,lambda symbol,tf:row(symbol,tf,4 if tf=='1h' else 50),send)
         self.assertEqual(calls,['A','B']); self.assertEqual(state['zones'],{'B|1h':'long'})
-        self.assertEqual(r.dispatch_counts,{'send_failed':1,'sent':1,'neutral':2})
+        self.assertEqual(r.dispatch_counts,{'send_failed':1,'sent':1})
 
     def test_failed_send_retried_next_cycle(self):
         state={'zones':{}}; scan=lambda symbol,tf:row(symbol,tf,4 if (symbol,tf)==('A','1h') else 50)

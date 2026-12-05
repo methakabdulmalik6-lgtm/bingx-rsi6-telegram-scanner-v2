@@ -146,36 +146,39 @@ def status_evidence(rows):
 
 
 def run(output, *, mode='full', minutes=60, client=None, get=None, clock=time.monotonic,
-        now_ms=lambda:time.time_ns()//1_000_000, session_factory=None, recover_missing=False):
+        now_ms=lambda:time.time_ns()//1_000_000, session_factory=None, recover_missing=False, crypto_hourly=False):
     if mode not in ('sample','full') or not 1 <= minutes <= 90: raise ValueError('Invalid mode or budget')
+    from tools import p183_scope
+    frames = p183_scope.FRAMES if crypto_hourly else p.FRAMES
+    in_scope = p183_scope.IN_SCOPE if crypto_hourly else p.IN_SCOPE
     started = clock(); deadline = started + minutes*60
     client = client or P18Client(p.scanner.BASE_URL)
     session_factory = session_factory or p.scanner.get_session
     get = get or (lambda path, params=None: client.get(session_factory, path, params, stop_requested=lambda:clock()>=deadline))
-    r = {'scope':'P18 read-only; crypto candidates and gold/silver; no signals', 'mode':mode,
+    r = {'scope':('P18.3 read-only; crypto candidates 1h only; no signals' if crypto_hourly else 'P18 read-only; crypto candidates and gold/silver; no signals'), 'mode':mode,
          'started_at':datetime.now(timezone.utc).isoformat(),'errors':[], 'pairs':[], 'stop_reason':'none',
          'classification_certified':False, 'chart_parity_certified':False, 'production_ready':False,
          'scope_expected_pairs':None,'validated_pairs':0,'selected_pairs':0, 'attempted_pairs':0,
-         'status_policy':'Only status 1 selected; status 25 restricts opening positions and is retained for audit.'}
+         'status_policy':'Only status 1 selected; status 25 retained for audit, eligibility not certified.'}
     pairs = {}; eligible=[]; selected=[]; calendars={}
     try:
         rows = get(p.CONTRACTS)
         symbols = active_contracts(rows)
-        pairs = {(s,f):{'symbol':s,'timeframe':f,'outcome':'classification_unavailable'} for s in symbols for f in p.FRAMES}
+        pairs = {(s,f):{'symbol':s,'timeframe':f,'outcome':'classification_unavailable'} for s in symbols for f in frames}
         r.update(contracts=len(symbols), expected_pairs=len(pairs), status_evidence=status_evidence(rows))
         schedule = get(p.p17.SCHEDULE)
-        mapping = p.classify_scope(symbols,schedule)
+        mapping = (p183_scope.classify_crypto_scope if crypto_hourly else p.classify_scope)(symbols,schedule)
         r['classification_counts'] = dict(Counter(x['scope_class'] for x in mapping.values()))
-        r['unresolved_pairs'] = 2*sum(x['scope_class']=='unresolved' for x in mapping.values())
-        eligible = [s for s in symbols if mapping[s]['scope_class'] in p.IN_SCOPE]
-        r['scope_expected_pairs']=2*len(eligible)
+        r['unresolved_pairs'] = len(frames)*sum(x['scope_class']=='unresolved' for x in mapping.values())
+        eligible = [s for s in symbols if mapping[s]['scope_class'] in in_scope]
+        r['scope_expected_pairs']=len(frames)*len(eligible)
         r['metal_registry_missing_from_active']=sorted(s+'-USDT' for s in p.METALS if s+'-USDT' not in symbols)
         metals = [s for s in eligible if mapping[s]['scope_class']!='crypto_candidate']
         crypto = [s for s in eligible if s not in metals]
         for pair, entry in pairs.items():
             entry.update(mapping[pair[0]])
             c=entry['scope_class']
-            entry['outcome']='classification_pending' if c=='unresolved' else 'not_selected' if c in p.IN_SCOPE else 'excluded_by_scope'
+            entry['outcome']='classification_pending' if c=='unresolved' else 'not_selected' if c in in_scope else 'excluded_by_scope'
         deferred={}
         for s in metals:
             try:
@@ -185,9 +188,9 @@ def run(output, *, mode='full', minutes=60, client=None, get=None, clock=time.mo
             if state!='ready': deferred[s]=state
         chosen_crypto = list(dict.fromkeys([s for s in ('BTC-USDT','ETH-USDT','SOL-USDT') if s in crypto]+crypto))
         selected = [s for s in metals if s not in deferred]+(chosen_crypto if mode=='full' else chosen_crypto[:10])
-        r['selected_pairs']=len(selected)*2
+        r['selected_pairs']=len(selected)*len(frames)
         for s in eligible:
-            for f in p.FRAMES:
+            for f in frames:
                 pairs[s,f]['outcome']=deferred.get(s,'not_attempted' if s in selected else 'not_selected')
         try: valid=ticker_valid(get('/openApi/swap/v2/quote/ticker'))
         except (BingXRequestError,MarketDataError):
@@ -196,7 +199,7 @@ def run(output, *, mode='full', minutes=60, client=None, get=None, clock=time.mo
         systemic=0
         # Both frames per symbol, metals first. A failed validation is not retried blindly.
         for s in selected:
-            for f in p.FRAMES:
+            for f in frames:
                 if clock()>=deadline: r['stop_reason']='deadline'; break
                 if client.snapshot()['cooldown_remaining_seconds']>60: r['stop_reason']='shared_cooldown'; break
                 e=pairs[s,f]; e['attempts']=1; r['attempted_pairs']+=1
@@ -235,7 +238,7 @@ def run(output, *, mode='full', minutes=60, client=None, get=None, clock=time.mo
         r['pairs']=list(pairs.values())
         r['validated_pairs']=sum(e['outcome']=='validated' for e in pairs.values())
         r['outcome_counts']=dict(Counter(e['outcome'] for e in pairs.values()))
-        r['timeframes']={f: {'scope_expected':sum(e.get('scope_class') in p.IN_SCOPE and e['timeframe']==f for e in pairs.values()), 'validated':sum(e['outcome']=='validated' and e['timeframe']==f for e in pairs.values()), 'attempted':sum('attempts' in e and e['timeframe']==f for e in pairs.values())} for f in p.FRAMES}
+        r['timeframes']={f: {'scope_expected':sum(e.get('scope_class') in in_scope and e['timeframe']==f for e in pairs.values()), 'validated':sum(e['outcome']=='validated' and e['timeframe']==f for e in pairs.values()), 'attempted':sum('attempts' in e and e['timeframe']==f for e in pairs.values())} for f in frames}
         r['scope_class_outcomes']={c:dict(Counter(e['outcome'] for e in pairs.values() if e.get('scope_class')==c)) for c in sorted({e['scope_class'] for e in pairs.values() if 'scope_class' in e})}
         r['history_received_pairs'] = sum(e.get('history_received', False) for e in pairs.values())
         r['selected_history_coverage_percent'] = (
@@ -265,11 +268,12 @@ if __name__=='__main__':
                         help='Use the environment proxy and CA configuration for public BingX reads')
     parser.add_argument('--recover-missing', action='store_true',
                         help='Make one targeted historical read for short or gapped candle responses')
+    parser.add_argument('--crypto-hourly', action='store_true', help='P18.3 crypto candidates on 1h only')
     args = parser.parse_args()
     if args.use_env_proxy:
         with requests.Session() as session:
             ok = run(args.output, mode=args.mode, minutes=args.minutes, session_factory=lambda: session,
-                     recover_missing=args.recover_missing)
+                     recover_missing=args.recover_missing, crypto_hourly=args.crypto_hourly)
     else:
-        ok = run(args.output, mode=args.mode, minutes=args.minutes, recover_missing=args.recover_missing)
+        ok = run(args.output, mode=args.mode, minutes=args.minutes, recover_missing=args.recover_missing, crypto_hourly=args.crypto_hourly)
     sys.exit(0 if ok else 1)

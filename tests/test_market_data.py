@@ -98,9 +98,9 @@ class MarketDataTests(unittest.TestCase):
             self.assertEqual(s.scan_one_symbol('X-USDT'),[]);rsi.assert_not_called()
     def test_coverage_and_preserved_state(self):
         state={'zones':{'X-USDT|1h':'long'}}
-        with patch.object(s,'get_active_usdt_contracts',return_value=['X-USDT']),patch.object(s,'get_24h_ticker_map',side_effect=RuntimeError('unavailable')),patch.object(s,'scan_one_timeframe',side_effect=MarketDataError('gap')),patch.object(s,'send_telegram_alert') as send,patch.object(s,'save_state'),self.assertLogs(level='INFO') as logs:
+        with patch.object(s,'get_crypto_usdt_contracts',return_value=['X-USDT']),patch.object(s,'get_24h_ticker_map',side_effect=RuntimeError('unavailable')),patch.object(s,'scan_one_timeframe',side_effect=MarketDataError('gap')),patch.object(s,'send_telegram_alert') as send,patch.object(s,'save_state'),self.assertLogs(level='INFO') as logs:
             s.scan_cycle(state)
-        self.assertIn('validated 0/2',' '.join(logs.output));self.assertEqual(state['zones'],{'X-USDT|1h':'long'});send.assert_not_called()
+        self.assertIn('validated 0/1',' '.join(logs.output));self.assertEqual(state['zones'],{'X-USDT|1h':'long'});send.assert_not_called()
     def test_yemen_clock(self):
         self.assertEqual(s.format_clock(0),'03:00 AM')
 

@@ -129,7 +129,7 @@ class CheckpointTests(unittest.TestCase):
         def scan(symbol,tf):
             if tf=='1h': raise MarketDataError('Not enough candles')
             return item(50,tf,symbol)
-        with patch.object(s,'STATE_FILE',self.path),patch.object(s,'get_active_usdt_contracts',return_value=['BTC-USDT']),patch.object(s,'get_24h_ticker_map',return_value={}),patch.object(s,'scan_one_timeframe',side_effect=scan):
+        with patch.object(s,'STATE_FILE',self.path),patch.object(s,'get_crypto_usdt_contracts',return_value=['BTC-USDT']),patch.object(s,'get_24h_ticker_map',return_value={}),patch.object(s,'scan_one_timeframe',side_effect=scan):
             report=s.scan_cycle({'zones':{}})
             self.assertEqual(report.next_priority,(('BTC-USDT','1h'),))
             self.assertEqual(s.load_state()['scan_priority'],[['BTC-USDT','1h']])

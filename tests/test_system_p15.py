@@ -48,6 +48,8 @@ class SystemTests(unittest.TestCase):
     def market(self,url,params,**kw):
         if url.endswith('/contracts'):
             data=[dict(symbol=x,currency='USDT',status=1) for x in self.symbols]
+        elif url.endswith('/tradingSchedule'):
+            data=[dict(symbol='NCSSTOCK-USDT',contractType='nonCryptoStock',marketStatus='open')]
         elif url.endswith('/ticker'):
             data=[dict(symbol=x,quoteVolume='500',closeTime=time.time_ns()//1_000_000) for x in self.symbols]
         else:
@@ -69,7 +71,7 @@ class SystemTests(unittest.TestCase):
         return Mock(status_code=200,json=Mock(return_value={'ok':True,'result':result}))
 
     def test_end_to_end_real_validation_rsi_delivery_restore_rearm(self):
-        self.mode[('A-USDT','1h')]='long'; self.mode[('B-USDT','1d')]='short'
+        self.mode[('A-USDT','1h')]='long'; self.mode[('B-USDT','1h')]='short'
         r=s.scan_cycle(s.load_state()); self.assertEqual(r.coverage,100); self.assertEqual(r.dispatch_counts['sent'],2)
         self.assertEqual(len(self.sent),4); self.assertEqual(len(self.edits),4)
         self.assertTrue(any('LONG 🟢0.00' in x['text'] for x in self.sent)); self.assertTrue(any('SHORT 🔴100.00' in x['text'] for x in self.sent))
@@ -95,7 +97,7 @@ class SystemTests(unittest.TestCase):
     def test_bad_market_data_not_rearmed_and_retry_only_bad_pair(self):
         self.mode[('A-USDT','1h')]='long';s.scan_cycle(s.load_state()); self.counts.clear()
         self.mode[('A-USDT','1h')]='gap';r=s.scan_cycle(s.load_state())
-        self.assertEqual(r.coverage,75);self.assertEqual(self.counts[('A-USDT','1h')],2)
+        self.assertEqual(r.coverage,50);self.assertEqual(self.counts[('A-USDT','1h')],2)
         self.assertEqual(s.load_state()['zones']['A-USDT|1h'],'long');self.assertEqual(len(self.sent),2)
         self.assertEqual(r.next_priority,(('A-USDT','1h'),))
 
@@ -126,15 +128,15 @@ class SystemTests(unittest.TestCase):
         def scan(sym,tf):
             if (sym,tf)==('A-USDT','1h'): return row(sym,tf,4)
             self.assertTrue(first.wait(3))
-            if (sym,tf)==('B-USDT','1d'): last.set()
+            if (sym,tf)==('B-USDT','1h'): last.set()
             return row(sym,tf,4)
         def dispatch(*args):
             first.set();self.assertTrue(last.wait(3));s._session_stop_event.set();return 'sent'
         with patch.object(s,'MAX_WORKERS',1),patch.object(s,'scan_one_timeframe',side_effect=scan),patch.object(s,'process_scan_result',side_effect=dispatch) as worker:
             r=s.scan_cycle(s.load_state())
-        self.assertEqual(worker.call_count,1);self.assertEqual(r.dispatch_counts['shutdown_deferred'],3)
-        self.assertEqual(len(r.next_priority),3); self.assertEqual(len(s.load_state()['scan_priority']),3)
-        self.assertEqual(s._metrics.snapshot({},1)['counts']['dispatch_deferred_pairs'],3)
+        self.assertEqual(worker.call_count,1);self.assertEqual(r.dispatch_counts['shutdown_deferred'],1)
+        self.assertEqual(len(r.next_priority),1); self.assertEqual(len(s.load_state()['scan_priority']),1)
+        self.assertEqual(s._metrics.snapshot({},1)['counts']['dispatch_deferred_pairs'],1)
 
     def test_concurrent_manual_and_signal_delivery(self):
         self.mode[('A-USDT','1h')]='long'
@@ -157,7 +159,7 @@ class SystemTests(unittest.TestCase):
         with patch.object(s,'MAX_WORKERS',1),patch.object(s,'get_session',return_value=Mock(get=outage)):
             r=s.scan_cycle(s.load_state())
         self.assertEqual(r.stop_reason,'systemic_failures');self.assertEqual(len(r.attempts),4)
-        self.assertEqual(len(r.unattempted),16);self.assertEqual(r.coverage,0)
+        self.assertEqual(len(r.unattempted),6);self.assertEqual(r.coverage,0)
         state=s.load_state();priority=tuple(map(tuple,state['scan_priority']))
         self.assertEqual(priority,r.next_priority);self.assertFalse(self.sent)
         with patch.object(s,'MAX_WORKERS',1):
@@ -169,14 +171,14 @@ class SystemTests(unittest.TestCase):
         started=threading.Event();last=threading.Event()
         def scan(sym,tf):
             if (sym,tf)!=('TEST000-USDT','1h'): self.assertTrue(started.wait(3))
-            if (sym,tf)==('TEST099-USDT','1d'): last.set()
+            if (sym,tf)==('TEST099-USDT','1h'): last.set()
             return row(sym,tf,4)
         def dispatch(*args):
             started.set();self.assertTrue(last.wait(5));s._session_stop_event.set();return 'sent'
         with patch.object(s,'MAX_WORKERS',1),patch.object(s,'scan_one_timeframe',side_effect=scan),patch.object(s,'process_scan_result',side_effect=dispatch) as worker:
             r=s.scan_cycle(s.load_state())
-        self.assertEqual(worker.call_count,1);self.assertEqual(r.dispatch_counts['shutdown_deferred'],199)
-        self.assertEqual(len(r.next_priority),199);self.assertEqual(len(s.load_state()['scan_priority']),199)
+        self.assertEqual(worker.call_count,1);self.assertEqual(r.dispatch_counts['shutdown_deferred'],99)
+        self.assertEqual(len(r.next_priority),99);self.assertEqual(len(s.load_state()['scan_priority']),99)
 
     def test_repeated_cycles_no_duplicate_alerts(self):
         self.mode[('A-USDT','1h')]='long'
@@ -184,11 +186,11 @@ class SystemTests(unittest.TestCase):
             r=s.scan_cycle(s.load_state());self.assertEqual(r.coverage,100)
         self.assertEqual(len(self.sent),2);self.assertEqual(s._metrics.snapshot({},1)['counts']['dispatch_duplicate_suppressed'],11)
 
-    def test_stress_1200_contracts_2400_pairs(self):
+    def test_stress_1200_contracts_1200_pairs(self):
         self.symbols=[f'TEST{i:04d}-USDT' for i in range(1200)]
         r=s.scan_cycle(s.load_state())
-        self.assertEqual(len(r.expected),2400);self.assertEqual(r.coverage,100)
-        self.assertEqual(r.dispatch_counts,{'neutral':2400});self.assertEqual(sum(self.counts.values()),2400)
-        self.assertFalse(self.sent);self.assertEqual(self.client.snapshot()['attempts'],2402)
+        self.assertEqual(len(r.expected),1200);self.assertEqual(r.coverage,100)
+        self.assertEqual(r.dispatch_counts,{'neutral':1200});self.assertEqual(sum(self.counts.values()),1200)
+        self.assertFalse(self.sent);self.assertEqual(self.client.snapshot()['attempts'],1203)
 
 if __name__=='__main__': unittest.main()

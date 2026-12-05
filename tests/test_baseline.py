@@ -29,7 +29,7 @@ class Baseline(unittest.TestCase):
 
     def test_strategy(self):
         self.assertEqual(s.RSI_LENGTH, 6)
-        self.assertEqual([(s.TIMEFRAMES[k]['long'], s.TIMEFRAMES[k]['short']) for k in ('1h','1d')], [(5,98),(6,96)])
+        self.assertEqual([(s.TIMEFRAMES[k]['long'], s.TIMEFRAMES[k]['short']) for k in s.TIMEFRAMES], [(5,98)])
     def test_rsi_rising(self): self.assertEqual(s.calculate_rsi(list(range(1,101))),100)
     def test_rsi_falling(self): self.assertEqual(s.calculate_rsi(list(range(100,0,-1))),0)
     def test_rsi_flat(self): self.assertEqual(s.calculate_rsi([10]*100),50)
@@ -37,7 +37,7 @@ class Baseline(unittest.TestCase):
     def test_rsi_wilder_seed(self): self.assertAlmostEqual(s.calculate_rsi([10,12,11,13,12,14,13]), 100*6/9, places=10)
     def test_rsi_wilder_update(self): self.assertAlmostEqual(s.calculate_rsi([10,12,11,13,12,14,13,15]), 100*14/19, places=10)
     def test_boundaries(self):
-        for tf, lo, hi in [('1h',5,98),('1d',6,96)]:
+        for tf, lo, hi in [('1h',5,98)]:
             with self.subTest(tf=tf):
                 for v, expected in [(lo,'long'),(lo+0.0001,None),(hi-0.0001,None),(hi,'short')]:
                     self.assertEqual(s.get_signal(tf,v)[0], expected)
@@ -95,7 +95,7 @@ class Baseline(unittest.TestCase):
     def test_scan_duplicate_and_rearm(self):
         state={'zones':{}}
         item={'symbol':'X-USDT','timeframe':'1h','rsi':4,'candle_time':0,'signal_price':10}
-        with patch.object(s,'get_active_usdt_contracts',return_value=['X-USDT']), patch.object(s,'get_24h_ticker_map',return_value={}), patch.object(s,'scan_one_timeframe',side_effect=lambda symbol,tf: dict(item) if tf == '1h' else dict(symbol=symbol,timeframe=tf,rsi=50,candle_time=0)), patch.object(s,'get_latest_price',return_value=10), patch.object(s,'send_telegram_alert',side_effect=acknowledge_mock) as send, patch.object(s,'save_state'):
+        with patch.object(s,'get_crypto_usdt_contracts',return_value=['X-USDT']), patch.object(s,'get_24h_ticker_map',return_value={}), patch.object(s,'scan_one_timeframe',side_effect=lambda symbol,tf: dict(item) if tf == '1h' else dict(symbol=symbol,timeframe=tf,rsi=50,candle_time=0)), patch.object(s,'get_latest_price',return_value=10), patch.object(s,'send_telegram_alert',side_effect=acknowledge_mock) as send, patch.object(s,'save_state'):
             s.scan_cycle(state); s.scan_cycle(state)
             self.assertEqual(send.call_count,1)
             item['rsi']=50; s.scan_cycle(state)

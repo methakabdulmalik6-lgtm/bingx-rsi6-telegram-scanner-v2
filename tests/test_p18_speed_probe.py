@@ -103,7 +103,7 @@ class ScopeBenchmarkTests(unittest.TestCase):
     def setUp(self):
         tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup);self.path=Path(tmp.name)/'report.json'
         net=patch('requests.sessions.Session.request',side_effect=AssertionError('offline only'));net.start();self.addCleanup(net.stop)
-    def run_case(self, *, rows=None,sched=None,mode='full',kline=None,tickers=None, advance=0):
+    def run_case(self, *, rows=None,sched=None,mode='full',kline=None,tickers=None, advance=0, crypto_hourly=False):
         rows=rows if rows is not None else [contract(s) for s in (B,G,S,O,A)]
         sched=sched if sched is not None else [row(G),row(S),row(O),row(A,'nonCryptoStock')]
         t=FakeTime();client=p.P18Client('https://example.invalid',clock=t.clock,sleep=t.sleep);calls=[]
@@ -115,7 +115,7 @@ class ScopeBenchmarkTests(unittest.TestCase):
             t.sleep(advance)
             return kline(params) if kline else fixture(params['interval'])
         with contextlib.redirect_stdout(io.StringIO()),patch.object(p.p.scanner,'send_telegram_alert') as send,patch.object(p.p.scanner,'save_state') as save:
-            ok=p.run(self.path,mode=mode,minutes=1,client=client,get=get,clock=t.clock,now_ms=lambda:NOW+1000)
+            ok=p.run(self.path,mode=mode,minutes=1,client=client,get=get,clock=t.clock,now_ms=lambda:NOW+1000,crypto_hourly=crypto_hourly)
             send.assert_not_called();save.assert_not_called()
         return ok,json.loads(self.path.read_text()),calls
     def test_scope_and_full(self):
@@ -151,3 +151,12 @@ class ScopeBenchmarkTests(unittest.TestCase):
         ok,r,c=self.run_case(kline=fail);self.assertFalse(ok);self.assertEqual(r['stop_reason'],'systemic_failures');self.assertEqual(r['attempted_pairs'],4)
 
 if __name__=='__main__':unittest.main()
+
+    def test_p183_crypto_only_hourly(self):
+        ok,r,c=self.run_case(crypto_hourly=True)
+        self.assertTrue(ok)
+        self.assertEqual(r['scope_expected_pairs'],1)
+        self.assertEqual(r['validated_pairs'],1)
+        self.assertEqual(set(r['timeframes']),{'1h'})
+        self.assertEqual([(q['symbol'],q['interval']) for path,q in c if path.endswith('/klines')],[(B,'1h')])
+        self.assertFalse(r['classification_certified'])

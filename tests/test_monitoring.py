@@ -104,7 +104,7 @@ class MonitoringTests(unittest.TestCase):
     def test_real_cycle_integration(self):
         from test_dispatch import row
         import time
-        with patch.object(s,'get_active_usdt_contracts',return_value=['A']),patch.object(s,'get_24h_ticker_map',return_value={}),patch.object(s,'save_state'),patch.object(s,'scan_one_timeframe',side_effect=lambda symbol,tf:row(symbol,tf,4 if tf=='1h' else 50)),patch.object(s,'telegram_api_request',side_effect=[{'message_id':1},{'message_id':2},{},{}]):
+        with patch.object(s,'get_crypto_usdt_contracts',return_value=['A']),patch.object(s,'get_24h_ticker_map',return_value={}),patch.object(s,'save_state'),patch.object(s,'scan_one_timeframe',side_effect=lambda symbol,tf:row(symbol,tf,4 if tf=='1h' else 50)),patch.object(s,'telegram_api_request',side_effect=[{'message_id':1},{'message_id':2},{},{}]):
             s.scan_cycle({'zones':{}})
         r=self.snapshot();c=r['counts'];self.assertEqual(r['coverage_percent'],100);self.assertEqual(c['signal_matches'],1);self.assertEqual(c['new_alert_episodes'],1);self.assertEqual(c['dispatch_sent'],1);self.assertEqual(c['alert_ack_private'],1);self.assertEqual(c['alert_ack_VIP'],1)
 
