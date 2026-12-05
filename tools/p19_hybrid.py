@@ -244,9 +244,13 @@ def receiver(engine,stop,*,connect=None,clock=time.monotonic,clock_ms=now_ms):
                 try:
                     msg=decode_frame(frame)
                     if msg=='Ping':
-                        with engine.lock:engine.counts['ping']+=1
-                        ws.send('Pong')
-                        with engine.lock:engine.counts['pong']+=1
+                        # A gate must not observe a partially handled heartbeat.
+                        # A send failure leaves an unmatched ping and is recorded
+                        # by the existing frame error handling.
+                        with engine.lock:
+                            engine.counts['ping']+=1
+                            ws.send('Pong')
+                            engine.counts['pong']+=1
                         continue
                     if not isinstance(msg,dict):
                         raise MarketDataError('invalid message')

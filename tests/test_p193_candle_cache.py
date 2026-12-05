@@ -18,6 +18,10 @@ def history(t,n=110):
     return [raw(t-i*STEP) for i in reversed(range(n))]
 
 class CacheTests(unittest.TestCase):
+    def test_user_excluded_ta_cannot_enter_cache(self):
+        with self.assertRaisesRegex(ValueError, 'invalid cache scope'):
+            CandleCache(['BTC-USDT','TA-USDT'])
+
     def test_full_bootstrap_and_delta_exact_math(self):
         c=CandleCache([S]);get=Mock(return_value=history(T))
         first=c.refresh(get,S,clock_ms=lambda:T+1000)

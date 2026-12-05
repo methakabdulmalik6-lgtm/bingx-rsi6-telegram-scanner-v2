@@ -40,6 +40,10 @@ class ScopeTests(unittest.TestCase):
 
     def test_explicit_user_exclusions_even_if_active(self):
         from tools.p183_scope import USER_EXCLUDED
+        self.assertEqual(USER_EXCLUDED, {
+            'NCSKDECK2USD-USDT', 'ICEBERG-USDT', 'NAIWA-USDT',
+            'ANSEM-USDT', 'TA-USDT',
+        })
         symbols=sorted(USER_EXCLUDED|{'BTC-USDT'})
         schedule=[dict(symbol='NCSKDECK2USD-USDT',contractType='nonCryptoStock',marketStatus='open')]
         mapping=classify_crypto_scope(symbols,schedule)

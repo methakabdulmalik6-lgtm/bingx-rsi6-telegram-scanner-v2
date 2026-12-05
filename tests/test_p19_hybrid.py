@@ -1,8 +1,9 @@
 """P19 deterministic tests, all market data synthetic, no network."""
+import threading
 import unittest
 from unittest.mock import Mock
 from tools.p19_hybrid import (Engine, direction, preliminary, final_observation,
-                              rest_snapshot, STEP, LIMIT, MIN_RECHECK_MS)
+                              rest_snapshot, receiver, STEP, LIMIT, MIN_RECHECK_MS)
 from market_data import MarketDataError
 from rsi_engine import calculate_rsi
 
@@ -16,6 +17,63 @@ def snapshot(status='Live'):
     return dict(rows=rows,observed_ms=T+1,requested_ms=T,rsi=50,recovery=[])
 
 class HybridV2Tests(unittest.TestCase):
+    def test_ping_and_pong_are_atomic_for_gate_snapshots(self):
+        engine=Engine([S])
+        stop=threading.Event()
+        pong_started=threading.Event()
+        finish_pong=threading.Event()
+
+        class Socket:
+            def settimeout(self,value):
+                pass
+            def recv(self):
+                return 'Ping'
+            def send(self,value):
+                if value=='Pong':
+                    pong_started.set()
+                    if not finish_pong.wait(5):
+                        raise RuntimeError('Pong test timed out')
+                    stop.set()
+            def close(self,timeout):
+                pass
+
+        worker=threading.Thread(target=receiver,args=(engine,stop),
+                                kwargs={'connect':lambda:Socket()})
+        worker.start()
+        try:
+            self.assertTrue(pong_started.wait(3))
+            acquired=engine.lock.acquire(blocking=False)
+            if acquired:
+                engine.lock.release()
+            self.assertFalse(acquired, 'heartbeat counters exposed an intermediate state')
+        finally:
+            finish_pong.set()
+            worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(engine.counts['ping'],1)
+        self.assertEqual(engine.counts['pong'],1)
+
+    def test_failed_pong_stays_visible_as_transport_error(self):
+        engine=Engine([S])
+        stop=threading.Event()
+
+        class Socket:
+            def settimeout(self,value):
+                pass
+            def recv(self):
+                return 'Ping'
+            def send(self,value):
+                if value=='Pong':
+                    stop.set()
+                    raise OSError('Pong send failed')
+            def close(self,timeout):
+                pass
+
+        receiver(engine,stop,connect=lambda:Socket())
+        self.assertEqual(engine.counts['ping'],1)
+        self.assertEqual(engine.counts['pong'],0)
+        self.assertEqual(engine.errors['frame: Pong send failed'],1)
+
     def test_exact_thresholds(self):
         self.assertEqual([direction(x) for x in (5,5.0001,97.9999,98)],['long',None,None,'short'])
     def test_open_mismatch_not_final_source(self):

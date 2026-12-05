@@ -3,7 +3,13 @@ from tools.p171_scope_probe import classify_scope
 
 FRAMES = ("1h",)
 IN_SCOPE = frozenset({"crypto_candidate"})
-USER_EXCLUDED = frozenset({"NCSKDECK2USD-USDT", "ICEBERG-USDT", "NAIWA-USDT", "ANSEM-USDT"})
+USER_EXCLUDED = frozenset({
+    "NCSKDECK2USD-USDT",
+    "ICEBERG-USDT",
+    "NAIWA-USDT",
+    "ANSEM-USDT",
+    "TA-USDT",
+})
 
 
 def classify_crypto_scope(symbols, schedule):

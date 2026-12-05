@@ -1,6 +1,6 @@
 """Queue acceptance tests: no quiet-market assumption, no hidden misses."""
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from tools.p1931_queue import QueueEngine, next_work, queue_status, gate, SustainedReadiness, HARD_SLA_MS, GUARD_SLA_MS
 from tools.p193_candle_cache import CandleCache, STEP
 from test_p193_candle_cache import T,S,raw,history
@@ -20,6 +20,18 @@ def seeded():
     return e,cache,new
 
 class QueueTests(unittest.TestCase):
+    def test_gate_duration_uses_snapshot_time_before_aggregation_finishes(self):
+        e,c,new=seeded()
+        with patch('tools.p1931_queue.time.monotonic',return_value=29):
+            final=gate([e],[S],[S],new+1001,new)
+        self.assertEqual(final['observed_monotonic'],29)
+        tracker=SustainedReadiness()
+        for second in (0,10,20):
+            earlier=dict(final,observed_monotonic=second)
+            self.assertFalse(tracker.sample(earlier,earlier['observed_monotonic']))
+        # Aggregation completes at 30, but the readiness snapshot was at 29.
+        self.assertFalse(tracker.sample(final,final['observed_monotonic']))
+
     def test_readiness_window_restarts_after_recovery_between_samples(self):
         e,c,new=seeded()
         tracker=SustainedReadiness()

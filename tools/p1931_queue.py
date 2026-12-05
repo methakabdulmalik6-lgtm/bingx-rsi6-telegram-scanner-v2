@@ -233,9 +233,11 @@ def gate(engines,selected,audit,ms,target):
     with ExitStack() as stack:
         for e in engines:stack.enter_context(e.lock)
         if ms is None:ms=now_ms()
+        observed_monotonic=time.monotonic()
         r=coverage(engines,selected,audit,ms,target)
         q=queue_status(engines,ms)
         r.update(q)
+        r['observed_monotonic']=observed_monotonic
         r['readiness_epochs']=[e.readiness_epoch for e in engines]
         r['recovery_gate_passed']=r['rollover_passed']
         # Any observed deadline miss or expired candidate is retained and blocks
@@ -330,7 +332,7 @@ def full_stage(selected,get,deadline,cache_path):
                 mono=time.monotonic()
                 last_sample=mono;sample_count+=1
                 last_target_snapshot=snap
-                if sustained.sample(snap,mono):
+                if sustained.sample(snap,snap['observed_monotonic']):
                     accepted=snap;break
             if closing_target:
                 break

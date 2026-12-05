@@ -19,7 +19,9 @@ class FullCoverageTests(unittest.TestCase):
         schedule=[dict(symbol='NCSKDECK2USD-USDT',contractType='nonCryptoStock',marketStatus='open')]
         selected,meta=inventory(rows,schedule)
         self.assertEqual(selected,['BTC-USDT'])
-        self.assertEqual(meta['classification_counts']['excluded_user'],4)
+        self.assertEqual(meta['classification_counts']['excluded_user'],5)
+        self.assertIn('TA-USDT',meta['explicit_exclusions'])
+        self.assertIn('TA-USDT',meta['exclusions_present_in_active'])
     def test_global_candidate_priority(self):
         a,b=Engine(['A-USDT']),Engine(['B-USDT'])
         a.enqueue('A-USDT','audit',T)
