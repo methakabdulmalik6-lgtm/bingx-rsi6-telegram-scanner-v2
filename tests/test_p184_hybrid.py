@@ -20,6 +20,10 @@ def message(t=START, symbol=SYMBOL, interval='1h'):
     return {'dataType':symbol+'@kline_'+interval,'data':{'s':symbol,'K':
         {'t':t,'T':t+STEP-1,'o':'10','h':'20','l':'5','c':'15','v':'101'}}}
 
+def linear_message(t=START, symbol=SYMBOL, interval='1h'):
+    return {'code':0,'s':symbol,'dataType':symbol+'@kline_'+interval,
+            'data':[{'T':t,'o':'10','h':'20','l':'5','c':'15','v':'101'}]}
+
 class HybridTests(unittest.TestCase):
     def test_gzip_ping(self):
         self.assertEqual(decode_frame(gzip.compress(b'Ping')),'Ping')
@@ -60,7 +64,7 @@ class HybridTests(unittest.TestCase):
                 self.sent.append(s)
                 if s!='Pong':
                     ident=json.loads(s)['id']
-                    self.frames.extend([gzip.compress(b'Ping'),json.dumps({'id':ident,'code':0}),json.dumps(message())])
+                    self.frames.extend([gzip.compress(b'Ping'),json.dumps({'id':ident,'code':0,'data':None}),json.dumps(linear_message())])
             def recv(self):
                 clock.t+=0.1
                 if self.frames:return self.frames.pop(0)
@@ -72,3 +76,27 @@ class HybridTests(unittest.TestCase):
         self.assertEqual(result['acks'],[SYMBOL])
         self.assertEqual(result['hybrid_validated'],[SYMBOL])
         self.assertIn('Pong',sock.sent)
+
+    def test_linear_swap_list_and_open_timestamp(self):
+        symbol, raw = parse_kline(linear_message(), {SYMBOL}, START+500)
+        self.assertEqual((symbol,raw['time'],raw['close']),(SYMBOL,START,'15'))
+        self.assertEqual(merge_live(seed(),raw,START+500),calculate_rsi(['10']*99+['15']))
+
+    def test_linear_batch_selects_current_without_synthetic_history(self):
+        msg=linear_message()
+        msg['data'].insert(0,linear_message(START-STEP)['data'][0])
+        self.assertEqual(parse_kline(msg,{SYMBOL},START+500)[1]['time'],START)
+
+    def test_linear_rejects_wrong_frame_symbol_stale_and_duplicate(self):
+        bad=[linear_message(symbol='ETH-USDT'),linear_message(interval='1d'),
+             linear_message(START-STEP),linear_message(START+STEP)]
+        dup=linear_message();dup['data']*=2;bad.append(dup)
+        for msg in bad:
+            with self.assertRaises(MarketDataError):
+                parse_kline(msg,{SYMBOL},START+500)
+
+    def test_linear_rejects_bad_row_and_mismatched_envelope(self):
+        msg=linear_message();msg['data'][0]['c']='30'
+        with self.assertRaises(MarketDataError):parse_kline(msg,{SYMBOL},START+500)
+        msg=linear_message();msg['s']='ETH-USDT'
+        with self.assertRaises(MarketDataError):parse_kline(msg,{SYMBOL,'ETH-USDT'},START+500)

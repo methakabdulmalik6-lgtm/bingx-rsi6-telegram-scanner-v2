@@ -46,17 +46,43 @@ def decode_frame(frame):
 
 
 def parse_kline(message, allowed, observed):
-    if not isinstance(message, dict):
-        raise MarketDataError('invalid message')
+    """Normalize linear-swap list payloads; retain documented nested format."""
+    if not isinstance(message, dict) or message.get('code', 0) not in (0, '0'):
+        raise MarketDataError('invalid message or server error')
     payload = message['data']
-    symbol = symbol_text(payload['s'])
+    if isinstance(payload, list):
+        symbol = symbol_text(message['s'])
+        if not payload or len(payload) > LIMIT:
+            raise MarketDataError('invalid candle batch size')
+        # Linear USDT swap T is opening time (not the spot closing timestamp).
+        rows = {}
+        for k in payload:
+            if not isinstance(k, dict):
+                raise MarketDataError('invalid candle row')
+            t = integer(k['T'], 'start time')
+            if t in rows:
+                raise MarketDataError('duplicate candle in batch')
+            if 's' in k and symbol_text(k['s']) != symbol:
+                raise MarketDataError('row symbol mismatch')
+            rows[t] = k
+        current = [t for t in rows if t <= observed < t + STEP]
+        if len(current) != 1:
+            raise MarketDataError('not a current hourly candle')
+        start = current[0]
+        k = rows[start]
+    elif isinstance(payload, dict):
+        symbol = symbol_text(payload['s'])
+        if 's' in message and symbol_text(message['s']) != symbol:
+            raise MarketDataError('envelope symbol mismatch')
+        k = payload['K']
+        start = integer(k['t'], 'start time')
+        end = integer(k['T'], 'end time')
+        if end not in (start + STEP - 1, start + STEP):
+            raise MarketDataError('unexpected candle end')
+    else:
+        raise MarketDataError('invalid kline payload')
     if symbol not in allowed or message.get('dataType') != symbol + '@kline_1h':
         raise MarketDataError('unexpected symbol or interval')
-    k = payload['K']
-    start = integer(k['t'], 'start time')
-    end = integer(k['T'], 'end time')
-    if end not in (start + STEP - 1, start + STEP):
-        raise MarketDataError('unexpected candle end')
     if not start <= observed < start + STEP:
         raise MarketDataError('not a current hourly candle')
     raw = dict(time=start, open=k['o'], high=k['h'], low=k['l'], close=k['c'], volume=k['v'])
@@ -105,11 +131,13 @@ def ws_stage(symbols, seeds, seconds=60, connect=None, clock=time.monotonic, clo
     started = clock()
     result = {'requested': list(symbols), 'acks': [], 'updates': [], 'hybrid_validated': [],
               'rejected': {}, 'errors': {}, 'latest_rsi': {}, 'first_update_seconds': {},
-              'ping_count': 0, 'pong_count': 0, 'messages': 0, 'connections': 0}
+              'ping_count': 0, 'pong_count': 0, 'messages': 0, 'connections': 0,
+              'public_frame_samples': [], 'payload_shapes': {}}
     pending = {}
     acks, updates, good = set(), set(), set()
     errs = Counter()
     latest = {}
+    shapes = Counter()
     ws = None
     try:
         ws = connect()
@@ -149,8 +177,16 @@ def ws_stage(symbols, seeds, seconds=60, connect=None, clock=time.monotonic, clo
                         acks.add(pending[ident])
                     else:
                         result['rejected'][pending[ident]] = str(msg['code'])
-                    if 'data' not in msg:
+                    if msg.get('data') is None:
                         continue
+                payload = msg.get('data')
+                shape = type(payload).__name__
+                shapes[shape] += 1
+                # Public kline evidence only, bounded sample count and size.
+                if len(result['public_frame_samples']) < 3:
+                    sample = json.dumps(msg, ensure_ascii=True)
+                    if len(sample) <= 4096:
+                        result['public_frame_samples'].append(msg)
                 observed = clock_ms()
                 symbol, row = parse_kline(msg, set(symbols), observed)
                 if symbol not in pending.values():
@@ -184,10 +220,10 @@ def ws_stage(symbols, seeds, seconds=60, connect=None, clock=time.monotonic, clo
             except Exception:
                 errs['close_failed'] += 1
         result.update(acks=sorted(acks), updates=sorted(updates), hybrid_validated=sorted(good),
-                      errors=dict(errs), elapsed_seconds=round(clock()-started,3),
+                      errors=dict(errs), payload_shapes=dict(shapes), elapsed_seconds=round(clock()-started,3),
                       missing_updates=sorted(set(symbols)-updates),
                       missing_hybrid=sorted(set(symbols)-good))
-    result['passed'] = bool(symbols and len(good)==len(symbols) and not errs
+    result['passed'] = bool(symbols and len(good)==len(symbols) and len(acks)==len(symbols) and not errs
                             and not result['rejected'] and result['ping_count']==result['pong_count'])
     return result
 
