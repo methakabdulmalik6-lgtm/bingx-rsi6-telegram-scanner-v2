@@ -1,0 +1,41 @@
+name: P18.4 Hybrid Pilot (PUBLIC READ ONLY)
+on:
+  push:
+    branches:
+      - 'fix/p18-4-hybrid-pilot'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: p184-hybrid-pilot
+  cancel-in-progress: false
+jobs:
+  pilot:
+    if: github.ref_name == 'fix/p18-4-hybrid-pilot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+      - name: Install and verify pilot dependencies
+        run: |
+          python -m pip install -r requirements-hybrid.txt
+          python -m pip check
+      - name: Offline regression
+        run: |
+          cp docs/P16_production_scan.yml.disabled .github/workflows/scan.yml
+          python -m unittest discover -s tests -q
+      - name: Public staged hybrid pilot
+        run: python -u tools/p184_hybrid_probe.py --max-stage 100 --seconds 60 --output p184_hybrid.json
+      - name: Upload public report
+        if: always() && hashFiles('p184_hybrid.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: p184-hybrid-report
+          path: p184_hybrid.json
+          retention-days: 3
+          if-no-files-found: error

@@ -1,0 +1,3 @@
+-r requirements.txt
+# Isolated WebSocket pilot dependency; TLS certificate verification stays enabled.
+websocket-client>=1.8.0,<2
