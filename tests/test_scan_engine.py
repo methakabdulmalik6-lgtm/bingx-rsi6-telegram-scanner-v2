@@ -46,7 +46,7 @@ class SchedulerTests(unittest.TestCase):
             if pair==('A','1h') and calls.count(pair)==1: raise MarketDataError('gap')
             return item(symbol,tf)
         r=scan_pairs(['A','B'], ['1h','1d'], scan,max_workers=1)
-        self.assertEqual(calls,[('A','1h'),('A','1d'),('B','1h'),('B','1h'),('A','1h')])
+        self.assertEqual(calls,[('A','1h'),('A','1d'),('B','1h'),('B','1d'),('A','1h')])
         self.assertEqual((r.first_pass_successes,r.recovered,r.coverage),(3,1,100))
         self.assertFalse(r.failures)
 

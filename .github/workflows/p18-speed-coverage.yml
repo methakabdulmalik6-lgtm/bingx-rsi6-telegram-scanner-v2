@@ -1,6 +1,9 @@
 name: P18.3 Crypto Hourly Coverage (READ ONLY)
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - 'fix/p18-3-crypto-hourly-only'
 permissions:
   contents: read
 concurrency:
@@ -30,7 +33,7 @@ jobs:
       - name: Read-only full scope speed and coverage
         run: python -u tools/p18_speed_probe.py --mode full --minutes 60 --recover-missing --crypto-hourly --output p18_market.json
       - name: Upload public benchmark report
-        if: always()
+        if: always() && hashFiles('p18_market.json') != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: p18-speed-coverage-report

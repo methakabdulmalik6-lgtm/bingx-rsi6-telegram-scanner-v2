@@ -53,7 +53,6 @@ class DispatchTests(unittest.TestCase):
                 return row(symbol, tf,4)
             if (symbol,tf)==('B','1h'):
                 observed.append(started.wait(2))
-            if (symbol,tf)==('B','1h'):
                 scan_end.set()
             return row(symbol,tf)
         def send(**kw):

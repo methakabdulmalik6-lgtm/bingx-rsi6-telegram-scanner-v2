@@ -21,3 +21,19 @@ class ScopeTests(unittest.TestCase):
         with patch.object(s,'send_telegram_alert') as send:
             self.assertEqual(s.process_scan_result(state,{'symbol':'BTC-USDT','timeframe':'1d'},{}),'out_of_scope')
             send.assert_not_called()
+
+    def test_hourly_strategy_only(self):
+        self.assertEqual(tuple(s.TIMEFRAMES), ('1h',))
+        self.assertEqual(s.RSI_LENGTH, 6)
+        self.assertEqual(s.get_signal('1h', 5)[0], 'long')
+        self.assertEqual(s.get_signal('1h', 98)[0], 'short')
+        self.assertIsNone(s.get_signal('1h', 5.0001)[0])
+        self.assertIsNone(s.get_signal('1h', 97.9999)[0])
+
+    def test_status_25_not_automatically_admitted(self):
+        contracts=[dict(symbol='BTC-USDT',currency='USDT',status=1),
+                   dict(symbol='ETH-USDT',currency='USDT',status=25),
+                   dict(symbol='NCCOGOLD2USD-USDT',currency='USDT',status=1)]
+        schedule=[dict(symbol='NCCOGOLD2USD-USDT',contractType='nonCryptoCommodity',marketStatus='open')]
+        with patch.object(s,'bingx_get',side_effect=[contracts,schedule]):
+            self.assertEqual(s.get_crypto_usdt_contracts(),['BTC-USDT'])

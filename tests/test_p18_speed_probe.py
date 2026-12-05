@@ -150,8 +150,6 @@ class ScopeBenchmarkTests(unittest.TestCase):
         def fail(q):raise BingXRequestError('BingX test',systemic=True)
         ok,r,c=self.run_case(kline=fail);self.assertFalse(ok);self.assertEqual(r['stop_reason'],'systemic_failures');self.assertEqual(r['attempted_pairs'],4)
 
-if __name__=='__main__':unittest.main()
-
     def test_p183_crypto_only_hourly(self):
         ok,r,c=self.run_case(crypto_hourly=True)
         self.assertTrue(ok)
@@ -160,3 +158,5 @@ if __name__=='__main__':unittest.main()
         self.assertEqual(set(r['timeframes']),{'1h'})
         self.assertEqual([(q['symbol'],q['interval']) for path,q in c if path.endswith('/klines')],[(B,'1h')])
         self.assertFalse(r['classification_certified'])
+
+if __name__=='__main__':unittest.main()
