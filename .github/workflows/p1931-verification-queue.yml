@@ -1,0 +1,43 @@
+name: P19.3.1 Verification Queue and Rollover (PUBLIC READ ONLY)
+on:
+  push:
+    branches:
+      - 'fix/p19-3-1-verification-queue'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: p1931-verification-queue
+  cancel-in-progress: false
+jobs:
+  full:
+    if: github.ref_name == 'fix/p19-3-1-verification-queue'
+    runs-on: ubuntu-latest
+    timeout-minutes: 95
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+      - name: Install and verify dependencies
+        run: |
+          python -m pip install -r requirements-hybrid.txt
+          python -m pip check
+      - name: Offline regression
+        run: |
+          cp docs/P16_production_scan.yml.disabled .github/workflows/scan.yml
+          python -m unittest discover -s tests -q
+      - name: Full coverage and bounded verification queue
+        run: python -u tools/p1931_queue.py --minutes 85 --output p1931_report.json --cache p1931_closed_cache.json
+      - name: Upload public report and closed cache
+        if: always() && hashFiles('p1931_report.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: p1931-queue-report
+          path: |
+            p1931_report.json
+            p1931_closed_cache.json
+          retention-days: 3
+          if-no-files-found: error

@@ -1,0 +1,334 @@
+"""P19.3.1: separate recovery and candidate work, public market pilot only."""
+import argparse
+import json
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from market_data import MarketDataError
+from tools.p193_candle_cache import (CandleCache, RolloverEngine, coverage, hour, now_ms,
+                                     STEP, AGE_PRIORITY_MS, MIN_RECHECK_MS, PRIORITY,
+                                     receiver, shards, inventory, P18Client, scanner)
+from tools.p19_hybrid import LOW, HIGH, GUARD_LOW, GUARD_HIGH, final_observation
+
+# Explicit pilot service objectives, not exchange guarantees. Every observed
+# candidate remains outstanding until a same-hour REST request covers it.
+HARD_SLA_MS=30_000
+GUARD_SLA_MS=60_000
+GATE_HOLD_SECONDS=30
+MAX_GATE_SAMPLE_GAP=10
+DRAIN_SECONDS=65
+
+
+class QueueEngine(RolloverEngine):
+    def __init__(self,symbols,target):
+        super().__init__(symbols,target)
+        self.candidates={}
+        self.covered_ms={}
+        self.recovery_latest={}
+        self.candidate_violations=[]
+        self.candidate_latency_max_ms=0
+        self.hard_latency_max_ms=0
+        self.last_sample_ms={}
+
+    def enqueue(self,symbol,reason,ms):
+        with self.lock:
+            if symbol not in self.symbols:raise ValueError('out of scope')
+            if reason!='candidate':
+                # Repeated no-seed/rollover observations are one requirement.
+                # Regression/reconnect events require a read started after them.
+                if reason in ('regression','reconnect') or symbol not in self.pending:
+                    self.recovery_latest[symbol]=ms
+                super().enqueue(symbol,reason,ms)
+                return
+            p=self.latest_previews.get(symbol)
+            if not p or p['observed_ms']!=ms:
+                return
+            if ms<=self.covered_ms.get(symbol,-1) or ms<=self.last_sample_ms.get(symbol,-1):
+                self.counts['candidate_duplicate_suppressed']+=1
+                return
+            self.last_sample_ms[symbol]=ms
+            hard=p['rsi']<=LOW or p['rsi']>=HIGH
+            old=self.candidates.get(symbol)
+            if old and old['hour']!=p['time']:
+                self.violation(symbol,old,'hour_expired',ms)
+                old=None
+            if old is None:
+                self.candidates[symbol]={'hour':p['time'],'first_ms':ms,'last_ms':ms,
+                    'hard_ms':ms if hard else None,'latest_rsi':p['rsi'],'overdue_logged':False}
+                self.counts['candidate_jobs_created']+=1
+            else:
+                old['last_ms']=ms;old['latest_rsi']=p['rsi']
+                if hard and old['hard_ms'] is None:old['hard_ms']=ms
+                self.counts['candidate_coalesced']+=1
+            self.counts['candidate_queue_high_water']=max(self.counts['candidate_queue_high_water'],len(self.candidates))
+
+    def violation(self,symbol,c,kind,ms):
+        self.candidate_violations.append({'symbol':symbol,'kind':kind,'hour':c['hour'],
+            'first_ms':c['first_ms'],'hard_ms':c['hard_ms'],'observed_ms':ms})
+        self.counts['candidate_'+kind]+=1
+
+    def check_candidates(self,ms):
+        with self.lock:
+            for s,c in list(self.candidates.items()):
+                if hour(ms)!=c['hour']:
+                    self.violation(s,c,'hour_expired',ms);del self.candidates[s]
+                    continue
+                deadline=min(c['first_ms']+GUARD_SLA_MS,
+                             c['hard_ms']+HARD_SLA_MS if c['hard_ms'] is not None else float('inf'))
+                if ms>deadline and not c['overdue_logged']:
+                    self.violation(s,c,'deadline_missed',ms);c['overdue_logged']=True
+
+    def verified_snapshot(self,symbol,reason,queued,snapshot,ms,audit=False):
+        with self.lock:
+            final_observation(snapshot,ms)
+            req=snapshot['requested_ms']
+            # Validate latency before clearing anything, including time spent in REST.
+            self.check_candidates(ms)
+            c=self.candidates.get(symbol)
+            self.covered_ms[symbol]=req
+            super().verified_snapshot(symbol,reason,queued,snapshot,ms,audit)
+            if symbol in self.target_verified:
+                first=self.target_verified_ms[symbol]
+                # Base class updates its timestamp on every read; retain first below.
+                if not hasattr(self,'first_target_verified_ms'):self.first_target_verified_ms={}
+                self.target_verified_ms[symbol]=self.first_target_verified_ms.setdefault(symbol,first)
+            if c and c['hour']==snapshot['rows'][-1]['time'] and c['first_ms']<=req:
+                self.candidate_latency_max_ms=max(self.candidate_latency_max_ms,ms-c['first_ms'])
+                if c['hard_ms'] is not None and c['hard_ms']<=req:
+                    self.hard_latency_max_ms=max(self.hard_latency_max_ms,ms-c['hard_ms'])
+                self.counts['candidate_jobs_served']+=1
+                # New WS observations after request start are NOT covered by it.
+                if c['last_ms']<=req:
+                    self.candidates.pop(symbol,None)
+                else:
+                    self.candidates[symbol]={'hour':c['hour'],'first_ms':c['last_ms'],
+                        'last_ms':c['last_ms'],'hard_ms':(c['hard_ms'] if c['hard_ms'] is not None and c['hard_ms']>req else
+                        c['last_ms'] if c['latest_rsi']<=LOW or c['latest_rsi']>=HIGH else None),
+                        'latest_rsi':c['latest_rsi'],'overdue_logged':False}
+            # Clear only satisfied recovery work. An event during the request
+            # still needs its own reconciliation, even after a successful read.
+            if self.recovery_latest.get(symbol,-1)<=req:
+                self.pending.pop(symbol,None);self.recovery_latest.pop(symbol,None)
+
+    def candidate_ready(self,s,ms):
+        c=self.candidates[s]
+        if ms<self.retry_after.get(s,0):return False
+        # True threshold observations do not wait for the 20s guard cooldown.
+        return c['hard_ms'] is not None or ms-self.last_rest.get(s,0)>=MIN_RECHECK_MS
+
+
+def next_work(engines,ms,candidates_only=False):
+    choices=[]
+    for i,e in enumerate(engines):
+        with e.lock:
+            e.check_candidates(ms)
+            for s,c in e.candidates.items():
+                if e.candidate_ready(s,ms):
+                    due=min(c['first_ms']+GUARD_SLA_MS,c['hard_ms']+HARD_SLA_MS if c['hard_ms'] is not None else float('inf'))
+                    choices.append((0 if c['hard_ms'] is not None else 2,due,s,i,'candidate',c['first_ms']))
+            if not candidates_only:
+                for s,(reason,t) in e.pending.items():
+                    if ms>=e.retry_after.get(s,0) and ms-e.last_rest.get(s,0)>=MIN_RECHECK_MS:
+                        choices.append((1 if ms-t>=AGE_PRIORITY_MS else 3,t,s,i,reason,t))
+    if not choices:return None
+    _,_,s,i,reason,t=min(choices)
+    e=engines[i]
+    with e.lock:
+        if reason!='candidate':
+            if s not in e.pending:return None
+            e.pending.pop(s)
+        e.last_rest[s]=ms
+        return e,(s,reason,t)
+
+
+def queue_status(engines,ms):
+    pending={};violations=[];max_age=0;hard_max_age=0;deadline_missed=[]
+    for e in engines:
+        with e.lock:
+            e.check_candidates(ms)
+            violations.extend(e.candidate_violations)
+            for s,c in e.candidates.items():
+                age=ms-c['first_ms']
+                hard_age=ms-c['hard_ms'] if c['hard_ms'] is not None else None
+                pending[s]={**c,'age_ms':age,'hard_age_ms':hard_age}
+                max_age=max(max_age,age)
+                hard_max_age=max(hard_max_age,hard_age or 0)
+                if age>GUARD_SLA_MS or (hard_age is not None and hard_age>HARD_SLA_MS):
+                    deadline_missed.append(s)
+    return {'candidate_pending':pending,'candidate_violations':violations,
+            'candidate_overdue':sorted(deadline_missed),'candidate_max_pending_age_ms':max_age,
+            'candidate_max_hard_pending_age_ms':hard_max_age,
+            'candidate_max_served_latency_ms':max((e.candidate_latency_max_ms for e in engines),default=0),
+            'candidate_max_hard_served_latency_ms':max((e.hard_latency_max_ms for e in engines),default=0)}
+
+
+def gate(engines,selected,audit,ms,target):
+    # One simultaneous snapshot under all shard locks. No denominator shrinkage.
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        for e in engines:stack.enter_context(e.lock)
+        r=coverage(engines,selected,audit,ms,target)
+        q=queue_status(engines,ms)
+        r.update(q)
+        r['recovery_gate_passed']=r['rollover_passed']
+        # Any observed deadline miss or expired candidate is retained and blocks
+        # acceptance. A live candidate within SLA does not mean corrupt history.
+        r['live_gate_passed']=bool(r['recovery_gate_passed'] and not q['candidate_overdue'] and not q['candidate_violations'])
+        return r
+
+
+def serve(cache,get,e,s,reason,queued,audit,target,failures):
+    try:
+        ms=now_ms()
+        full_audit=ms>=target and s in audit and s not in e.audit_verified
+        snap=cache.refresh(get,s,force_full=full_audit)
+        e.verified_snapshot(s,reason,queued,snap,now_ms(),audit=full_audit)
+        failures.pop(s,None)
+    except (MarketDataError,RuntimeError,ValueError,KeyError) as exc:
+        e.fail_seed(s,exc,now_ms())
+        with e.lock:
+            e.counts['rest_confirmation_failures']+=1
+            # Even a candidate failure invalidates the available seed until
+            # verified again. Candidate remains pending and its age is retained.
+            e.enqueue(s,'rollover' if now_ms()>=target else 'no_seed',now_ms())
+        failures[s]=str(exc)[:180]
+
+
+def full_stage(selected,get,deadline,cache_path):
+    started=time.monotonic()
+    wall=now_ms();target=hour(wall)+STEP
+    if target-wall<90_000:target+=STEP
+    groups=shards(selected);engines=[QueueEngine(g,target) for g in groups]
+    cache=CandleCache(selected);owner={s:e for e in engines for s in e.symbols}
+    audit={s for group in groups for s in group[:3]}
+    stop=threading.Event();threads=[]
+    target_scheduled=False;checkpoint=None;bootstrap_done=set();failures={}
+    last_progress=0;last_sample=0;ready_since=None;max_sample_gap=0;accepted=None;sample_count=0
+    boot=list(selected)
+    try:
+        for e in engines:
+            t=threading.Thread(target=receiver,args=(e,stop),daemon=True)
+            t.start();threads.append(t);stop.wait(1)
+        while time.monotonic()<deadline-DRAIN_SECONDS-15:
+            ms=now_ms()
+            if hour(ms)>target:break
+            if ms>=target and not target_scheduled:
+                checkpoint=cache.checkpoint(cache_path,ms);target_scheduled=True
+                for s,e in owner.items():
+                    with e.lock:
+                        if s not in e.target_verified:e.enqueue(s,'rollover',ms)
+                print(json.dumps({'event':'hour_boundary','target_ms':target,'checkpoint':checkpoint,
+                                  'bootstrap_attempted':len(bootstrap_done)}),flush=True)
+            # Evaluate the live gate while work is flowing, not just when idle.
+            mono=time.monotonic()
+            if target_scheduled and not boot and mono-last_sample>=1:
+                gap=mono-last_sample if last_sample else 0
+                last_sample=mono;sample_count+=1
+                snap=gate(engines,selected,audit,ms,target)
+                if snap['live_gate_passed']:
+                    if ready_since is None or gap>MAX_GATE_SAMPLE_GAP:
+                        ready_since=mono
+                    else:max_sample_gap=max(max_sample_gap,gap)
+                    if mono-ready_since>=GATE_HOLD_SECONDS:
+                        accepted=snap;break
+                else:ready_since=None
+            if mono-last_progress>=60:
+                last_progress=mono
+                q=queue_status(engines,ms)
+                metrics=[]
+                for e in engines:
+                    with e.lock:metrics.append((len(e.acks),len(e.updates),len(e.seeds),len(e.target_verified),len(e.pending)))
+                print(json.dumps({'event':'progress','expected':len(selected),'bootstrap_attempted':len(bootstrap_done),
+                    'acks':sum(x[0] for x in metrics),'received':sum(x[1] for x in metrics),
+                    'seeded':sum(x[2] for x in metrics),'post_rollover_rest':sum(x[3] for x in metrics),
+                    'recovery_pending':sum(x[4] for x in metrics),'candidate_pending':len(q['candidate_pending']),
+                    'candidate_violations':len(q['candidate_violations'])}),flush=True)
+            # During bootstrap, don't starve already observed signal candidates.
+            work=next_work(engines,ms,candidates_only=bool(boot))
+            if work is None and boot:
+                s=boot.pop(0);e=owner[s];queued=ms;reason='no_seed'
+                with e.lock:e.pending.pop(s,None);e.last_rest[s]=ms
+                bootstrap_done.add(s);work=e,(s,reason,queued)
+            if work:
+                e,(s,reason,queued)=work
+                serve(cache,get,e,s,reason,queued,audit,target,failures)
+            else:stop.wait(.2)
+        result=accepted or gate(engines,selected,audit,now_ms(),target)
+    finally:
+        stop.set()
+        join_end=time.monotonic()+15
+        for t in threads:t.join(max(0,join_end-time.monotonic()))
+    live=sum(t.is_alive() for t in threads)
+    # Freeze new intake, then drain every outstanding candidate. The coverage
+    # snapshot above represents the LIVE window, not the subsequent drain.
+    # No extra structural failures or deadline violations may be hidden.
+    drain_started=time.monotonic()
+    drain_end=min(deadline-5,drain_started+DRAIN_SECONDS)
+    if accepted and not live:
+        while time.monotonic()<drain_end and hour(now_ms())==target:
+            q=queue_status(engines,now_ms())
+            if not q['candidate_pending']:break
+            work=next_work(engines,now_ms(),candidates_only=True)
+            if work:
+                e,(s,reason,queued)=work
+                serve(cache,get,e,s,reason,queued,audit,target,failures)
+            else:time.sleep(.2)
+    q=queue_status(engines,now_ms())
+    residual={s:r for e in engines for s,r in e.pending.items()}
+    residual_failures={s:r for e in engines for s,r in e.seed_errors.items()}
+    result.update(live_threads_after_stop=live,bootstrap_attempted=len(bootstrap_done),
+                  cache_counts=dict(cache.counts),closed_revisions=cache.revisions,
+                  boundary_checkpoint=checkpoint,final_checkpoint=cache.checkpoint(cache_path,now_ms()),
+                  remaining_failures=failures,sustained_gate_30s=accepted is not None,
+                  gate_sample_count=sample_count,gate_max_sample_gap_seconds=round(max_sample_gap,3),
+                  candidate_drain=q,drain_seconds=round(time.monotonic()-drain_started,3),
+                  post_drain_recovery_pending=residual,post_drain_seed_failures=residual_failures,
+                  elapsed_seconds=round(time.monotonic()-started,3))
+    result['rollover_passed']=bool(accepted is not None and not live and not failures and not residual
+         and not residual_failures and not q['candidate_pending'] and not q['candidate_violations'])
+    return result
+
+
+def run(output,cache_path,minutes=85):
+    started=time.monotonic();deadline=started+minutes*60
+    client=P18Client(scanner.BASE_URL)
+    get=lambda path,params=None:client.get(scanner.get_session,path,params,
+                                          stop_requested=lambda:time.monotonic()>=deadline)
+    report={'scope':'P19.3.1 full candidate coverage and bounded verification queue',
+            'started_at':datetime.now(timezone.utc).isoformat(),'errors':[],
+            'strategy':{'length':6,'interval':'1h','long_max':LOW,'short_min':HIGH,
+                        'guard_low':GUARD_LOW,'guard_high':GUARD_HIGH},
+            'candidate_sla_ms':{'hard':HARD_SLA_MS,'guard':GUARD_SLA_MS},
+            'classification_certified':False,'chart_parity_certified':False,
+            'cross_run_cache_certified':False,'production_ready':False}
+    try:
+        selected,meta=inventory(get('/openApi/swap/v2/quote/contracts'),
+                                get('/openApi/swap/v1/quote/tradingSchedule'))
+        report.update(meta,eligible=len(selected))
+        report['full']=full_stage(selected,get,deadline,cache_path)
+        f=report['full']
+        print(json.dumps({k:f[k] for k in ('expected','acked','fresh','canonical_current_previews',
+             'post_rollover_rest_verified','post_rollover_full_audit','rollover_passed',
+             'sustained_gate_30s','cache_counts','elapsed_seconds')},allow_nan=False),flush=True)
+    except Exception as exc:report['errors'].append(type(exc).__name__+': '+str(exc)[:200])
+    finally:
+        report.update(api=client.snapshot(),elapsed_seconds=round(time.monotonic()-started,3),
+                      finished_at=datetime.now(timezone.utc).isoformat())
+        report['coverage_passed']=bool(report.get('full',{}).get('rollover_passed')
+                                      and not report['errors'] and not report.get('classification_unresolved'))
+        path=Path(output);tmp=path.with_suffix('.tmp')
+        tmp.write_text(json.dumps(report,indent=2,allow_nan=False)+'\n',encoding='utf-8');tmp.replace(path)
+    return report['coverage_passed']
+
+
+if __name__=='__main__':
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output',default='p1931_report.json')
+    parser.add_argument('--cache',default='p1931_closed_cache.json')
+    parser.add_argument('--minutes',type=int,choices=(70,85,90),default=85)
+    args=parser.parse_args()
+    sys.exit(0 if run(args.output,args.cache,args.minutes) else 1)
