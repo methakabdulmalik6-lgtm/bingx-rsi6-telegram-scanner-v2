@@ -42,11 +42,12 @@ class ScopeTests(unittest.TestCase):
         from tools.p183_scope import USER_EXCLUDED
         self.assertEqual(USER_EXCLUDED, {
             'NCSKDECK2USD-USDT', 'ICEBERG-USDT', 'NAIWA-USDT',
-            'ANSEM-USDT', 'TA-USDT',
+            'ANSEM-USDT',
         })
-        symbols=sorted(USER_EXCLUDED|{'BTC-USDT'})
+        symbols=sorted(USER_EXCLUDED|{'BTC-USDT','TA-USDT'})
         schedule=[dict(symbol='NCSKDECK2USD-USDT',contractType='nonCryptoStock',marketStatus='open')]
         mapping=classify_crypto_scope(symbols,schedule)
         self.assertEqual({s for s,v in mapping.items() if v['scope_class']=='excluded_user'},USER_EXCLUDED)
+        self.assertEqual(mapping['TA-USDT']['scope_class'],'crypto_candidate')
         with patch.object(s,'get_active_usdt_contracts',return_value=symbols),patch.object(s,'bingx_get',return_value=schedule):
-            self.assertEqual(s.get_crypto_usdt_contracts(),['BTC-USDT'])
+            self.assertEqual(s.get_crypto_usdt_contracts(),['BTC-USDT','TA-USDT'])

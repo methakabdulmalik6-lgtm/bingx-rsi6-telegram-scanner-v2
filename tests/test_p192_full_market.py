@@ -15,13 +15,13 @@ class FullCoverageTests(unittest.TestCase):
         for values,size in [(['BTC-USDT']*2,100),(['BTC-USDT'],101),([],100),(list(USER_EXCLUDED),100)]:
             with self.assertRaises(ValueError):shards(values,size)
     def test_inventory_user_exclusions(self):
-        rows=[dict(symbol=s,currency='USDT',status=1) for s in sorted(USER_EXCLUDED|{'BTC-USDT'})]
+        rows=[dict(symbol=s,currency='USDT',status=1) for s in sorted(USER_EXCLUDED|{'BTC-USDT','TA-USDT'})]
         schedule=[dict(symbol='NCSKDECK2USD-USDT',contractType='nonCryptoStock',marketStatus='open')]
         selected,meta=inventory(rows,schedule)
-        self.assertEqual(selected,['BTC-USDT'])
-        self.assertEqual(meta['classification_counts']['excluded_user'],5)
-        self.assertIn('TA-USDT',meta['explicit_exclusions'])
-        self.assertIn('TA-USDT',meta['exclusions_present_in_active'])
+        self.assertEqual(selected,['BTC-USDT','TA-USDT'])
+        self.assertEqual(meta['classification_counts']['excluded_user'],4)
+        self.assertNotIn('TA-USDT',meta['explicit_exclusions'])
+        self.assertNotIn('TA-USDT',meta['exclusions_present_in_active'])
     def test_global_candidate_priority(self):
         a,b=Engine(['A-USDT']),Engine(['B-USDT'])
         a.enqueue('A-USDT','audit',T)

@@ -8,7 +8,6 @@ USER_EXCLUDED = frozenset({
     "ICEBERG-USDT",
     "NAIWA-USDT",
     "ANSEM-USDT",
-    "TA-USDT",
 })
 
 
