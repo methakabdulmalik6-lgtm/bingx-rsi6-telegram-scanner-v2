@@ -5,6 +5,7 @@ import io
 import json
 import sys
 import time
+from decimal import Decimal
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -111,10 +112,8 @@ def merge_live(seed, live, observed):
     if not t <= observed < t + STEP:
         raise MarketDataError('stale live update')
     if t == last and status == 'Live':
-        if str(history[-1]['open']) != str(live['open']):
-            from decimal import Decimal
-            if Decimal(str(history[-1]['open'])) != Decimal(str(live['open'])):
-                raise MarketDataError('REST/WS open mismatch')
+        if Decimal(str(history[-1]['open'])) != Decimal(str(live['open'])):
+            raise MarketDataError('REST/WS open mismatch')
         candidate = history[:-1] + [live]
     elif t == last + STEP and status == 'Closed':
         candidate = history[1:] + [live]
@@ -132,7 +131,7 @@ def ws_stage(symbols, seeds, seconds=60, connect=None, clock=time.monotonic, clo
     result = {'requested': list(symbols), 'acks': [], 'updates': [], 'hybrid_validated': [],
               'rejected': {}, 'errors': {}, 'latest_rsi': {}, 'first_update_seconds': {},
               'ping_count': 0, 'pong_count': 0, 'messages': 0, 'connections': 0,
-              'public_frame_samples': [], 'payload_shapes': {}}
+              'public_frame_samples': [], 'payload_shapes': {}, 'open_mismatches': {}}
     pending = {}
     acks, updates, good = set(), set(), set()
     errs = Counter()
@@ -205,7 +204,16 @@ def ws_stage(symbols, seeds, seconds=60, connect=None, clock=time.monotonic, clo
                             or Decimal(str(row['low'])) > Decimal(str(prev['low']))
                             or Decimal(str(row['volume'])) < Decimal(str(prev['volume']))):
                         raise MarketDataError('regressing cumulative candle')
-                value = merge_live(seeds[symbol], row, observed)
+                try:
+                    value = merge_live(seeds[symbol], row, observed)
+                except MarketDataError as exc:
+                    if str(exc) == 'REST/WS open mismatch':
+                        rest = seeds[symbol][0][-1]
+                        evidence = result['open_mismatches'].setdefault(symbol, {
+                            'count': 0, 'first': {'rest': dict(rest), 'ws': dict(row), 'observed_ms': observed}})
+                        evidence['count'] += 1
+                        evidence['last'] = {'rest': dict(rest), 'ws': dict(row), 'observed_ms': observed}
+                    raise
                 latest[symbol] = row
                 good.add(symbol)
                 result['latest_rsi'][symbol] = value
@@ -226,6 +234,39 @@ def ws_stage(symbols, seeds, seconds=60, connect=None, clock=time.monotonic, clo
     result['passed'] = bool(symbols and len(good)==len(symbols) and len(acks)==len(symbols) and not errs
                             and not result['rejected'] and result['ping_count']==result['pong_count'])
     return result
+
+
+def retry_open_mismatches(stage, selected, seeds, get, seconds, *,
+                          seed_fn=seed_history, stage_fn=ws_stage, clock_ms=now_ms):
+    """One bounded retry; re-seed only affected symbols and keep strict gate."""
+    mismatches = stage.get('open_mismatches', {})
+    if (stage.get('passed') or not mismatches or stage.get('rejected')
+            or set(stage.get('errors', {})) != {'MarketDataError: REST/WS open mismatch'}
+            or set(stage.get('acks', [])) != set(selected)
+            or set(stage.get('updates', [])) != set(selected)
+            or stage.get('ping_count') != stage.get('pong_count')):
+        return None
+    record = {'reason': 'open mismatch targeted reseed', 'refreshed': [], 'refresh_errors': {},
+              'comparison': {}, 'retry': None}
+    for symbol in sorted(mismatches):
+        previous = mismatches[symbol]['last']
+        try:
+            fresh = seed_fn(get, symbol)
+            seeds[symbol] = fresh
+            row = fresh[0][-1]
+            same = integer(row['time'], 'time') == integer(previous['ws']['time'], 'time')
+            record['refreshed'].append(symbol)
+            record['comparison'][symbol] = {
+                'previous': previous, 'fresh_rest': dict(row), 'observed_ms': clock_ms(),
+                'same_candle': same,
+                'open_matches_previous_ws': (Decimal(str(row['open'])) == Decimal(str(previous['ws']['open']))) if same else None}
+        except (MarketDataError, RuntimeError, ValueError) as exc:
+            record['refresh_errors'][symbol] = str(exc)[:150]
+    if not record['refresh_errors']:
+        # Repeat the full selected cohort to verify simultaneous coverage, never
+        # convert a historical mismatch into a success by dropping its symbol.
+        record['retry'] = stage_fn(selected, seeds, seconds)
+    return record
 
 
 def run(output, sizes=(10,50,100), seconds=60):
@@ -267,6 +308,19 @@ def run(output, sizes=(10,50,100), seconds=60):
             stage['stage_size']=size
             stage['rest_attempts_for_seed']=client.snapshot()['attempts']-seed_before
             stage['seeded']=sum(s in seeds for s in selected)
+            first = stage
+            recovery_before = client.snapshot()['attempts']
+            recovery = retry_open_mismatches(first, selected, seeds, get, seconds)
+            if recovery is not None:
+                retry = recovery.pop('retry')
+                recovery['rest_attempts'] = client.snapshot()['attempts'] - recovery_before
+                if retry is not None:
+                    stage = retry
+                    stage['stage_size'] = size
+                    stage['seeded'] = sum(s in seeds for s in selected)
+                    stage['rest_attempts_for_seed'] = first['rest_attempts_for_seed']
+                    stage['initial_attempt'] = first
+                stage['open_mismatch_recovery'] = recovery
             report['stages'].append(stage)
             print(json.dumps({'stage_size':size,'acked':len(stage['acks']),'updates':len(stage['updates']),
                               'hybrid':len(stage['hybrid_validated']),'passed':stage['passed'],

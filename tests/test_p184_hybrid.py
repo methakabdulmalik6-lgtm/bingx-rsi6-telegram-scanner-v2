@@ -3,7 +3,7 @@ import gzip
 import json
 import unittest
 from unittest.mock import patch
-from tools.p184_hybrid_probe import decode_frame, parse_kline, merge_live, STEP, ws_stage
+from tools.p184_hybrid_probe import decode_frame, parse_kline, merge_live, STEP, ws_stage, retry_open_mismatches
 from market_data import MarketDataError
 from rsi_engine import calculate_rsi
 
@@ -100,3 +100,39 @@ class HybridTests(unittest.TestCase):
         with self.assertRaises(MarketDataError):parse_kline(msg,{SYMBOL},START+500)
         msg=linear_message();msg['s']='ETH-USDT'
         with self.assertRaises(MarketDataError):parse_kline(msg,{SYMBOL,'ETH-USDT'},START+500)
+
+    def test_open_mismatch_never_ignored(self):
+        raw=candle(START,'15');raw['open']='11'
+        with self.assertRaisesRegex(MarketDataError,'REST/WS open mismatch'):
+            merge_live(seed(),raw,START+1)
+
+    def test_targeted_reseed_then_full_cohort_retry(self):
+        raw=candle(START,'15');raw['open']='11'
+        selected=[SYMBOL,'ETH-USDT']
+        seeds={s:seed() for s in selected}
+        stage={'passed':False,'acks':selected,'updates':selected,'ping_count':1,'pong_count':1,
+               'errors':{'MarketDataError: REST/WS open mismatch':1},
+               'open_mismatches':{SYMBOL:{'last':{'rest':candle(START),'ws':raw,'observed_ms':START+1}}}}
+        with patch('tools.p184_hybrid_probe.seed_history') as unused:
+            from unittest.mock import Mock
+            fresh=seed();fresh[0][-1]=raw
+            reseed=Mock(return_value=fresh)
+            rerun=Mock(return_value={'passed':True})
+            rec=retry_open_mismatches(stage,selected,seeds,None,60,seed_fn=reseed,stage_fn=rerun,clock_ms=lambda:START+2)
+            reseed.assert_called_once_with(None,SYMBOL)
+            rerun.assert_called_once_with(selected,seeds,60)
+            self.assertTrue(rec['comparison'][SYMBOL]['open_matches_previous_ws'])
+            self.assertTrue(rec['retry']['passed'])
+
+    def test_persistent_mismatch_not_certified(self):
+        from unittest.mock import Mock
+        raw=candle(START);raw['open']='11'
+        stage={'passed':False,'acks':[SYMBOL],'updates':[SYMBOL],'ping_count':1,'pong_count':1,
+               'errors':{'MarketDataError: REST/WS open mismatch':2},
+               'open_mismatches':{SYMBOL:{'last':{'rest':candle(START),'ws':raw,'observed_ms':START+1}}}}
+        rec=retry_open_mismatches(stage,[SYMBOL],{SYMBOL:seed()},None,60,
+            seed_fn=Mock(return_value=seed()),stage_fn=Mock(return_value={'passed':False}),clock_ms=lambda:START+2)
+        self.assertFalse(rec['comparison'][SYMBOL]['open_matches_previous_ws'])
+        self.assertFalse(rec['retry']['passed'])
+        stage['errors']['other']=1
+        self.assertIsNone(retry_open_mismatches(stage,[SYMBOL],{},None,60))
