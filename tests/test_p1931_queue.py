@@ -155,6 +155,16 @@ class QueueTests(unittest.TestCase):
         e.enqueue(S,'regression',new+2001)
         e.verified_snapshot(S,'candidate',new+1500,snap,new+2002)
         self.assertIn(S,e.pending)
+    def test_recovery_at_request_timestamp_remains_pending(self):
+        for reason in ('regression','reconnect'):
+            with self.subTest(reason=reason):
+                e,c,new=seeded()
+                snap=c.refresh(Mock(return_value=history(new,5)),S,clock_ms=lambda:new+3000)
+                e.enqueue(S,reason,new+3000)
+                e.verified_snapshot(S,'candidate',new+1500,snap,new+3001)
+                self.assertIn(S,e.pending)
+                self.assertEqual(e.recovery_latest[S],new+3000)
+
     def test_new_observation_after_request_not_discarded(self):
         e,c,new=seeded()
         preview(e,new+2000,5.4)

@@ -163,7 +163,7 @@ class QueueEngine(RolloverEngine):
                         'latest_rsi':later[-1][1],'overdue_logged':False,'samples':later}
             # Clear only satisfied recovery work. An event during the request
             # still needs its own reconciliation, even after a successful read.
-            if self.recovery_latest.get(symbol,-1)<=req:
+            if self.recovery_latest.get(symbol,-1)<req:
                 self.pending.pop(symbol,None);self.recovery_latest.pop(symbol,None)
 
     def candidate_ready(self,s,ms):
