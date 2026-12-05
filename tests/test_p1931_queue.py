@@ -94,3 +94,26 @@ class QueueTests(unittest.TestCase):
     def test_recovery_not_hidden_by_candidate(self):
         e,c,new=seeded();preview(e,new+2000,5.4);e.enqueue(S,'regression',new+2001)
         self.assertFalse(gate([e],[S],[S],new+2002,new)['live_gate_passed'])
+
+    def test_post_request_earliest_and_hard_crossing_preserved(self):
+        e,c,new=seeded();preview(e,new+2000,5)
+        snap=c.refresh(Mock(return_value=history(new,5)),S,clock_ms=lambda:new+3000)
+        preview(e,new+3001,5.5);preview(e,new+3002,4.9);preview(e,new+3003,5.5)
+        e.verified_snapshot(S,'candidate',new+2000,snap,new+3004)
+        self.assertEqual(e.candidates[S]['first_ms'],new+3001)
+        self.assertEqual(e.candidates[S]['hard_ms'],new+3002)
+        self.assertEqual(len(e.candidates[S]['samples']),3)
+    def test_redundant_no_seed_during_successful_read_cleared(self):
+        e,c,new=seeded()
+        snap=c.refresh(Mock(return_value=history(new,5)),S,clock_ms=lambda:new+3000)
+        e.enqueue(S,'no_seed',new+3001)
+        e.verified_snapshot(S,'no_seed',new+2000,snap,new+3002)
+        self.assertFalse(e.pending)
+    def test_repeated_hard_throttle_and_opposite_priority(self):
+        e,c,new=seeded();preview(e,new+2000,5)
+        snap=c.refresh(Mock(return_value=history(new,5)),S,clock_ms=lambda:new+3000)
+        e.verified_snapshot(S,'candidate',new+2000,snap,new+3000)
+        preview(e,new+4000,4.9)
+        self.assertFalse(e.candidate_ready(S,new+4001))
+        preview(e,new+4002,98)
+        self.assertTrue(e.candidate_ready(S,new+4003))

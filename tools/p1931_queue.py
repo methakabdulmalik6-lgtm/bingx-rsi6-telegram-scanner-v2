@@ -21,6 +21,8 @@ GUARD_SLA_MS=60_000
 GATE_HOLD_SECONDS=30
 MAX_GATE_SAMPLE_GAP=10
 DRAIN_SECONDS=65
+MAX_CANDIDATE_SAMPLES=4096
+HARD_REPEAT_MS=10_000
 
 
 class QueueEngine(RolloverEngine):
@@ -33,6 +35,8 @@ class QueueEngine(RolloverEngine):
         self.candidate_latency_max_ms=0
         self.hard_latency_max_ms=0
         self.last_sample_ms={}
+        self.last_hard_covered={}
+        self.first_target_verified_ms={}
 
     def enqueue(self,symbol,reason,ms):
         with self.lock:
@@ -40,7 +44,7 @@ class QueueEngine(RolloverEngine):
             if reason!='candidate':
                 # Repeated no-seed/rollover observations are one requirement.
                 # Regression/reconnect events require a read started after them.
-                if reason in ('regression','reconnect') or symbol not in self.pending:
+                if reason in ('regression','reconnect'):
                     self.recovery_latest[symbol]=ms
                 super().enqueue(symbol,reason,ms)
                 return
@@ -58,9 +62,15 @@ class QueueEngine(RolloverEngine):
                 old=None
             if old is None:
                 self.candidates[symbol]={'hour':p['time'],'first_ms':ms,'last_ms':ms,
-                    'hard_ms':ms if hard else None,'latest_rsi':p['rsi'],'overdue_logged':False}
+                    'hard_ms':ms if hard else None,'latest_rsi':p['rsi'],'overdue_logged':False,
+                    'samples':[(ms,p['rsi'])]}
                 self.counts['candidate_jobs_created']+=1
             else:
+                if len(old['samples'])>=MAX_CANDIDATE_SAMPLES:
+                    if not old.get('overflow_logged'):
+                        self.violation(symbol,old,'sample_overflow',ms);old['overflow_logged']=True
+                    return
+                old['samples'].append((ms,p['rsi']))
                 old['last_ms']=ms;old['latest_rsi']=p['rsi']
                 if hard and old['hard_ms'] is None:old['hard_ms']=ms
                 self.counts['candidate_coalesced']+=1
@@ -94,7 +104,6 @@ class QueueEngine(RolloverEngine):
             if symbol in self.target_verified:
                 first=self.target_verified_ms[symbol]
                 # Base class updates its timestamp on every read; retain first below.
-                if not hasattr(self,'first_target_verified_ms'):self.first_target_verified_ms={}
                 self.target_verified_ms[symbol]=self.first_target_verified_ms.setdefault(symbol,first)
             if c and c['hour']==snapshot['rows'][-1]['time'] and c['first_ms']<=req:
                 self.candidate_latency_max_ms=max(self.candidate_latency_max_ms,ms-c['first_ms'])
@@ -102,13 +111,20 @@ class QueueEngine(RolloverEngine):
                     self.hard_latency_max_ms=max(self.hard_latency_max_ms,ms-c['hard_ms'])
                 self.counts['candidate_jobs_served']+=1
                 # New WS observations after request start are NOT covered by it.
-                if c['last_ms']<=req:
+                covered=[(t,v) for t,v in c['samples'] if t<=req]
+                later=[(t,v) for t,v in c['samples'] if t>req]
+                hard_covered=[(t,v) for t,v in covered if v<=LOW or v>=HIGH]
+                if hard_covered:
+                    self.last_hard_covered[symbol]=(ms,'long' if hard_covered[-1][1]<=LOW else 'short')
+                if not later:
                     self.candidates.pop(symbol,None)
                 else:
-                    self.candidates[symbol]={'hour':c['hour'],'first_ms':c['last_ms'],
-                        'last_ms':c['last_ms'],'hard_ms':(c['hard_ms'] if c['hard_ms'] is not None and c['hard_ms']>req else
-                        c['last_ms'] if c['latest_rsi']<=LOW or c['latest_rsi']>=HIGH else None),
-                        'latest_rsi':c['latest_rsi'],'overdue_logged':False}
+                    # Preserve the FIRST post-request observation and every
+                    # hard crossing, not just the latest (possibly guard-only) value.
+                    self.candidates[symbol]={'hour':c['hour'],'first_ms':later[0][0],
+                        'last_ms':later[-1][0],
+                        'hard_ms':next((t for t,v in later if v<=LOW or v>=HIGH),None),
+                        'latest_rsi':later[-1][1],'overdue_logged':False,'samples':later}
             # Clear only satisfied recovery work. An event during the request
             # still needs its own reconciliation, even after a successful read.
             if self.recovery_latest.get(symbol,-1)<=req:
@@ -117,8 +133,14 @@ class QueueEngine(RolloverEngine):
     def candidate_ready(self,s,ms):
         c=self.candidates[s]
         if ms<self.retry_after.get(s,0):return False
-        # True threshold observations do not wait for the 20s guard cooldown.
-        return c['hard_ms'] is not None or ms-self.last_rest.get(s,0)>=MIN_RECHECK_MS
+        if c['hard_ms'] is not None:
+            hard_zones={'long' if v<=LOW else 'short' for _,v in c['samples'] if v<=LOW or v>=HIGH}
+            last=self.last_hard_covered.get(s)
+            # New/opposite hard direction gets immediate priority. Continuing
+            # hard observations use a 10s cooldown within the 30s SLA.
+            return (last is None or hard_zones!={last[1]} or
+                    ms-last[0]>=HARD_REPEAT_MS or ms-c['hard_ms']>=HARD_SLA_MS-5000)
+        return ms-self.last_rest.get(s,0)>=MIN_RECHECK_MS
 
 
 def next_work(engines,ms,candidates_only=False):
@@ -154,7 +176,7 @@ def queue_status(engines,ms):
             for s,c in e.candidates.items():
                 age=ms-c['first_ms']
                 hard_age=ms-c['hard_ms'] if c['hard_ms'] is not None else None
-                pending[s]={**c,'age_ms':age,'hard_age_ms':hard_age}
+                pending[s]={**{k:v for k,v in c.items() if k!='samples'},'sample_count':len(c['samples']),'age_ms':age,'hard_age_ms':hard_age}
                 max_age=max(max_age,age)
                 hard_max_age=max(hard_max_age,hard_age or 0)
                 if age>GUARD_SLA_MS or (hard_age is not None and hard_age>HARD_SLA_MS):
@@ -171,6 +193,7 @@ def gate(engines,selected,audit,ms,target):
     from contextlib import ExitStack
     with ExitStack() as stack:
         for e in engines:stack.enter_context(e.lock)
+        if ms is None:ms=now_ms()
         r=coverage(engines,selected,audit,ms,target)
         q=queue_status(engines,ms)
         r.update(q)
@@ -228,7 +251,7 @@ def full_stage(selected,get,deadline,cache_path):
             if target_scheduled and not boot and mono-last_sample>=1:
                 gap=mono-last_sample if last_sample else 0
                 last_sample=mono;sample_count+=1
-                snap=gate(engines,selected,audit,ms,target)
+                snap=gate(engines,selected,audit,None,target)
                 if snap['live_gate_passed']:
                     if ready_since is None or gap>MAX_GATE_SAMPLE_GAP:
                         ready_since=mono
@@ -257,7 +280,7 @@ def full_stage(selected,get,deadline,cache_path):
                 e,(s,reason,queued)=work
                 serve(cache,get,e,s,reason,queued,audit,target,failures)
             else:stop.wait(.2)
-        result=accepted or gate(engines,selected,audit,now_ms(),target)
+        result=accepted or gate(engines,selected,audit,None,target)
     finally:
         stop.set()
         join_end=time.monotonic()+15
