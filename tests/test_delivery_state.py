@@ -95,10 +95,15 @@ class DeliveryStateTests(unittest.TestCase):
         self.dispatch(responses=[1,2]); self.dispatch(item(99),responses=[s.TelegramRejected(403),s.TelegramRejected(403)])
         out,sends,_ = self.dispatch(responses=[3,4]); self.assertEqual(out,'sent'); self.assertEqual(len(sends),2)
 
-    def test_timeframes_are_independent(self):
+    def test_hourly_symbols_independent_and_daily_disabled(self):
         self.dispatch(responses=[1,s.TelegramRejected(403)])
-        out,sends,_ = self.dispatch(item(tf='1d'),responses=[2,3]); self.assertEqual(out,'sent'); self.assertEqual(len(sends),2)
-        self.assertIn(KEY,self.state['deliveries']); self.assertEqual(self.state['zones'],{'BTC-USDT|1d':'long'})
+        self.state['zones']['BTC-USDT|1d']='long'
+        out,sends,mock = self.dispatch(item(tf='1d'))
+        self.assertEqual((out,sends),('out_of_scope',[])); mock.assert_not_called()
+        out,sends,_ = self.dispatch(item(symbol='ETH-USDT'),responses=[2,3])
+        self.assertEqual(out,'sent'); self.assertEqual(len(sends),2)
+        self.assertIn(KEY,self.state['deliveries'])
+        self.assertEqual(self.state['zones'],{'BTC-USDT|1d':'long','ETH-USDT|1h':'long'})
 
     def test_restart_keeps_receipt_and_original_snapshot(self):
         self.dispatch(responses=[1,s.TelegramRejected(403)])

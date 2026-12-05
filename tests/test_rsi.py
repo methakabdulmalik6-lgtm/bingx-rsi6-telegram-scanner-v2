@@ -79,7 +79,7 @@ class RsiTests(unittest.TestCase):
             candles[-1]['status']=status
             with patch.object(s,'get_klines',return_value=candles):
                 rows=s.scan_one_symbol('X-USDT')
-            self.assertEqual(len(rows),2)
+            self.assertEqual([row['timeframe'] for row in rows],['1h'])
             for row in rows:
                 self.assertEqual(row['candle_status'],status)
                 self.assertEqual(row['rsi'],reference(closes))
@@ -88,7 +88,7 @@ class RsiTests(unittest.TestCase):
         candles=[{'close':i+1,'time':i,'status':'Live'} for i in range(7)]
         with patch.object(s,'get_klines',return_value=candles):
             rows=s.scan_one_symbol('X-USDT')
-        self.assertEqual(len(rows),2)
+        self.assertEqual([row['timeframe'] for row in rows],['1h'])
         self.assertTrue(all(r['rsi']==100 and r['rsi_history_status']=='short_history' for r in rows))
     def test_live_last_price_changes_rsi(self):
         closes=random_closes(4,100)
